@@ -1,0 +1,521 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  PDFX v2 always-on co-located Rust API + Docling 2.156 GPU host stack.
+  Stages cleanly side-by-side (default pdfx-next.alliancegenome.org) with zero
+  impact on live v1 pdfx.alliancegenome.org until explicit ALB cutover.
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: staging
+    AllowedValues: [staging, prod]
+    Description: Deployment environment tag (staging for pdfx-next, prod for cutover).
+
+  ResourcePrefix:
+    Type: String
+    Default: pdfx-v2
+    AllowedPattern: "[a-z0-9-]+"
+    Description: Resource naming prefix for security group, target group, launch template, and ASG.
+
+  DomainName:
+    Type: String
+    Default: pdfx-next.alliancegenome.org
+    Description: Public DNS hostname routed through the shared agr-services ALB.
+
+  ListenerRulePriority:
+    Type: Number
+    Default: 115
+    MinValue: 1
+    MaxValue: 50000
+    Description: Unique ALB HTTPS listener rule priority (v1 uses 110; v2 staging uses 115).
+
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Prebaked PDFX v2 GPU AMI ID (built by deploy/aws/v2/ami/pdfx-v2.pkr.hcl).
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Default: vpc-55522232
+    Description: VPC containing the shared agr-services ALB and PDFX RDS instance.
+
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Default: subnet-04262fc338f638054,subnet-0d4703177afb1797d
+    Description: Private NAT subnets in ALB-enabled AZs (us-east-1a and us-east-1b).
+
+  AlbSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Default: sg-072250ddfe2d82f3f
+    Description: Security group attached to the shared agr-services ALB.
+
+  RdsSecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Default: sg-077fe44e16a8908ec
+    Description: Existing pdfx-rds-sg security group (receives additive 5432 ingress from pdfx-v2-host-sg).
+
+  SentryIngestionSecurityGroupId:
+    Type: String
+    Default: ""
+    Description: Optional Sentry private-ingestion SG (receives additive 9000 ingress if non-empty).
+
+  SentryRuntimeSecretArn:
+    Type: String
+    Default: ""
+    Description: Optional Secrets Manager ARN for PDFX Sentry runtime DSN.
+
+  SentryProject:
+    Type: String
+    Default: pdfx-dev
+    AllowedValues: [pdfx-dev, pdfx-prod]
+
+  AlbHttpsListenerArn:
+    Type: String
+    Default: arn:aws:elasticloadbalancing:us-east-1:100225593120:listener/app/agr-services/e75691865c2bbfb1/c9cd61e1f8237d0e
+
+  AlbFullName:
+    Type: String
+    Default: app/agr-services/e75691865c2bbfb1
+    Description: LoadBalancer CloudWatch dimension value for the shared agr-services ALB.
+
+  AlbDnsName:
+    Type: String
+    Default: agr-services-1974539419.us-east-1.elb.amazonaws.com.
+
+  AlbCanonicalHostedZoneId:
+    Type: String
+    Default: Z35SXDOTRQ7X7K
+
+  PublicHostedZoneId:
+    Type: String
+    Default: Z3IZ3D6V94JEC2
+
+  AuditS3BucketName:
+    Type: String
+    Default: agr-pdf-extraction-benchmark
+
+  SharedSsmPath:
+    Type: String
+    Default: pdfx
+    Description: Existing shared SSM prefix (only explicitly enumerated safe parameters are granted).
+
+  V2SsmPath:
+    Type: String
+    Default: pdfx-v2
+    Description: Dedicated SSM prefix for v2-specific non-secret settings.
+
+  PrimaryInstanceType:
+    Type: String
+    Default: g4dn.xlarge
+    Description: Primary always-on GPU instance type (NVIDIA Tesla T4 16 GiB VRAM, 125 GB NVMe).
+
+  DesiredCapacity:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 2
+
+  AlertTopicArn:
+    Type: String
+    Default: ""
+    Description: Optional SNS topic ARN for CloudWatch alarms.
+
+  TicketTag:
+    Type: String
+    Default: KANBAN-2286
+
+Conditions:
+  HasSentrySecret: !Not [!Equals [!Ref SentryRuntimeSecretArn, ""]]
+  HasSentryIngestionSg: !Not [!Equals [!Ref SentryIngestionSecurityGroupId, ""]]
+  HasAlertTopic: !Not [!Equals [!Ref AlertTopicArn, ""]]
+
+Resources:
+  # --- Dedicated Least-Privilege Host Security Group ---
+  HostSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub "${ResourcePrefix}-host-sg"
+      GroupDescription: Dedicated PDFX v2 GPU host security group (ALB-only port 8080 ingress)
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8080
+          ToPort: 8080
+          SourceSecurityGroupId: !Ref AlbSecurityGroupId
+          Description: HTTPS-terminated traffic from shared agr-services ALB only
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+          Description: Outbound NAT/VPC traffic (RDS, S3, Cognito JWKS, SSM, Sentry)
+      Tags:
+        - Key: Name
+          Value: !Sub "${ResourcePrefix}-host-sg"
+        - Key: Team
+          Value: specialists
+        - Key: Project
+          Value: pdfx
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Owner
+          Value: ctabone
+        - Key: Ticket
+          Value: !Ref TicketTag
+
+  # Explicit additive RDS ingress from pdfx-v2-host-sg (never attach wide-open default/VPN SG!)
+  RdsIngressFromV2Host:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !Ref RdsSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !Ref HostSecurityGroup
+      Description: Allow PostgreSQL access from dedicated pdfx-v2-host-sg
+
+  SentryIngressFromV2Host:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasSentryIngestionSg
+    Properties:
+      GroupId: !Ref SentryIngestionSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 9000
+      ToPort: 9000
+      SourceSecurityGroupId: !Ref HostSecurityGroup
+      Description: Allow private Sentry SDK ingestion from dedicated pdfx-v2-host-sg
+
+  # --- Least-Privilege IAM Role (NO /pdfx/* wildcard, NO OpenAI key, NO DB migrate role) ---
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ResourcePrefix}-host-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: !Sub "${ResourcePrefix}-least-privilege"
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadExplicitSafeSsmParametersOnly
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/database-url"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/audit-s3-bucket"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/cognito-user-pool-id"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/cognito-region"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/cognito-required-scope"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/cognito-accepted-scopes"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/cognito-accepted-client-ids"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${V2SsmPath}/*"
+              - Sid: ListAuditAndQueuePrefixes
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !Sub "arn:${AWS::Partition}:s3:::${AuditS3BucketName}"
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - "pdfx/audit/*"
+                      - "pdfx-proxy-queue/payloads/v2/*"
+              - Sid: ReadAndWriteAuditAndV2QueueObjects
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:PutObjectTagging
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${AuditS3BucketName}/pdfx/audit/*"
+                  - !Sub "arn:${AWS::Partition}:s3:::${AuditS3BucketName}/pdfx-proxy-queue/payloads/v2/*"
+              - Sid: DeleteOnlyV2QueueUploadsNeverAuditHistory
+                Effect: Allow
+                Action:
+                  - s3:DeleteObject
+                  - s3:AbortMultipartUpload
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${AuditS3BucketName}/pdfx-proxy-queue/payloads/v2/*"
+              - !If
+                - HasSentrySecret
+                - Sid: ReadSentryRuntimeSecret
+                  Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                  Resource: !Ref SentryRuntimeSecretArn
+                - !Ref AWS::NoValue
+      Tags:
+        - Key: Team
+          Value: specialists
+        - Key: Project
+          Value: pdfx
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Owner
+          Value: ctabone
+        - Key: Ticket
+          Value: !Ref TicketTag
+
+  HostInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub "${ResourcePrefix}-host-profile"
+      Roles:
+        - !Ref HostRole
+
+  # --- v2 SSM Configuration Parameters (non-secret) ---
+  SsmSentryProject:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${V2SsmPath}/sentry-project"
+      Type: String
+      Value: !Ref SentryProject
+      Tags:
+        Team: specialists
+        Project: pdfx
+        Environment: !Ref EnvironmentName
+        Owner: ctabone
+        Ticket: !Ref TicketTag
+
+  SsmSentryEnvironment:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${V2SsmPath}/sentry-environment"
+      Type: String
+      Value: !Ref EnvironmentName
+      Tags:
+        Team: specialists
+        Project: pdfx
+        Environment: !Ref EnvironmentName
+        Owner: ctabone
+        Ticket: !Ref TicketTag
+
+  SsmSentrySecretId:
+    Type: AWS::SSM::Parameter
+    Condition: HasSentrySecret
+    Properties:
+      Name: !Sub "/${V2SsmPath}/sentry-runtime-secret-id"
+      Type: String
+      Value: !Ref SentryRuntimeSecretArn
+      Tags:
+        Team: specialists
+        Project: pdfx
+        Environment: !Ref EnvironmentName
+        Owner: ctabone
+        Ticket: !Ref TicketTag
+
+  # --- Target Group & ALB Routing ---
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub "${ResourcePrefix}-tg"
+      VpcId: !Ref VpcId
+      TargetType: instance
+      Protocol: HTTP
+      Port: 8080
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "8080"
+      HealthCheckPath: /api/v1/health
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher:
+        HttpCode: "200"
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+      Tags:
+        - Key: Team
+          Value: specialists
+        - Key: Project
+          Value: pdfx
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Owner
+          Value: ctabone
+        - Key: Ticket
+          Value: !Ref TicketTag
+
+  AlbListenerRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !Ref AlbHttpsListenerArn
+      Priority: !Ref ListenerRulePriority
+      Conditions:
+        - Field: host-header
+          HostHeaderConfig:
+            Values:
+              - !Ref DomainName
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  DnsRecord:
+    Type: AWS::Route53::RecordSet
+    Properties:
+      HostedZoneId: !Ref PublicHostedZoneId
+      Name: !Ref DomainName
+      Type: A
+      AliasTarget:
+        DNSName: !Ref AlbDnsName
+        HostedZoneId: !Ref AlbCanonicalHostedZoneId
+        EvaluateTargetHealth: true
+
+  # --- Launch Template & Always-On MixedInstances ASG ---
+  HostLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${ResourcePrefix}-lt"
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref PrimaryInstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt HostInstanceProfile.Arn
+        SecurityGroupIds:
+          - !Ref HostSecurityGroup
+        MetadataOptions:
+          HttpEndpoint: enabled
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              VolumeSize: 50
+              VolumeType: gp3
+              Iops: 3000
+              Throughput: 250
+              VolumeInitializationRate: 300
+              Encrypted: true
+              DeleteOnTermination: true
+        Monitoring:
+          Enabled: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub "${ResourcePrefix}-host"
+              - Key: Team
+                Value: specialists
+              - Key: Project
+                Value: pdfx
+              - Key: Environment
+                Value: !Ref EnvironmentName
+              - Key: Owner
+                Value: ctabone
+              - Key: Ticket
+                Value: !Ref TicketTag
+          - ResourceType: volume
+            Tags:
+              - Key: Name
+                Value: !Sub "${ResourcePrefix}-root"
+              - Key: Team
+                Value: specialists
+              - Key: Project
+                Value: pdfx
+              - Key: Environment
+                Value: !Ref EnvironmentName
+              - Key: Owner
+                Value: ctabone
+              - Key: Ticket
+                Value: !Ref TicketTag
+        UserData:
+          Fn::Base64: !Sub |
+            #!/usr/bin/env bash
+            set -euo pipefail
+            mkdir -p /etc/systemd/system/pdfx-env.service.d
+            cat > /etc/systemd/system/pdfx-env.service.d/override.conf <<'EOF'
+            [Service]
+            Environment=AWS_REGION=${AWS::Region}
+            Environment=PDFX_SHARED_SSM_PREFIX=/${SharedSsmPath}
+            Environment=PDFX_V2_SSM_PREFIX=/${V2SsmPath}
+            EOF
+            systemctl daemon-reload
+            systemctl restart pdfx-nvme.service pdfx-imds-block.service pdfx-env.service pdfx-worker.service pdfx-api.service
+
+  HostAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub "${ResourcePrefix}-asg"
+      VPCZoneIdentifier: !Ref SubnetIds
+      MinSize: !Ref DesiredCapacity
+      DesiredCapacity: !Ref DesiredCapacity
+      MaxSize: 2
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600
+      TargetGroupARNs:
+        - !Ref TargetGroup
+      MixedInstancesPolicy:
+        InstancesDistribution:
+          OnDemandPercentageAboveBaseCapacity: 100
+          OnDemandAllocationStrategy: prioritized
+        LaunchTemplate:
+          LaunchTemplateSpecification:
+            LaunchTemplateId: !Ref HostLaunchTemplate
+            Version: !GetAtt HostLaunchTemplate.LatestVersionNumber
+          Overrides:
+            - InstanceType: !Ref PrimaryInstanceType
+            - InstanceType: g4dn.2xlarge
+            - InstanceType: g5.xlarge
+            - InstanceType: g6.xlarge
+      Tags:
+        - Key: Name
+          Value: !Sub "${ResourcePrefix}-host"
+          PropagateAtLaunch: true
+        - Key: Team
+          Value: specialists
+          PropagateAtLaunch: true
+        - Key: Project
+          Value: pdfx
+          PropagateAtLaunch: true
+        - Key: Environment
+          Value: !Ref EnvironmentName
+          PropagateAtLaunch: true
+        - Key: Owner
+          Value: ctabone
+          PropagateAtLaunch: true
+        - Key: Ticket
+          Value: !Ref TicketTag
+          PropagateAtLaunch: true
+
+  # --- CloudWatch Alarms ---
+  UnhealthyHostAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: HasAlertTopic
+    Properties:
+      AlarmName: !Sub "${ResourcePrefix}-no-healthy-hosts"
+      AlarmDescription: PDFX v2 Target Group has zero healthy instances
+      Namespace: AWS/ApplicationELB
+      MetricName: HealthyHostCount
+      Dimensions:
+        - Name: TargetGroup
+          Value: !GetAtt TargetGroup.TargetGroupFullName
+        - Name: LoadBalancer
+          Value: !Ref AlbFullName
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions:
+        - !Ref AlertTopicArn
+
+Outputs:
+  ServiceUrl:
+    Description: HTTPS endpoint for PDFX v2
+    Value: !Sub "https://${DomainName}"
+  HostSecurityGroupId:
+    Description: Dedicated PDFX v2 host security group ID
+    Value: !Ref HostSecurityGroup
+  AutoScalingGroupName:
+    Description: PDFX v2 Auto Scaling Group name
+    Value: !Ref HostAutoScalingGroup
+  TargetGroupArn:
+    Description: PDFX v2 ALB Target Group ARN
+    Value: !Ref TargetGroup

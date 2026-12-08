@@ -1,0 +1,24 @@
+[Unit]
+Description=PDFX v2 Rust API & Job Coordinator
+After=network-online.target pdfx-nvme.service pdfx-env.service pdfx-worker.service
+Wants=network-online.target pdfx-worker.service
+Requires=pdfx-nvme.service pdfx-env.service
+
+[Service]
+Type=simple
+User=pdfx-api
+Group=pdfx
+UMask=0007
+EnvironmentFile=/run/pdfx-api/env
+ExecStart=/opt/pdfx/bin/pdfx-api
+Restart=always
+RestartSec=2
+TimeoutStopSec=60
+KillSignal=SIGTERM
+OOMScoreAdjust=-900
+LimitNOFILE=65536
+NoNewPrivileges=no
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

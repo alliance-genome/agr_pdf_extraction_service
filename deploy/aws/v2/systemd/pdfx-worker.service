@@ -1,0 +1,34 @@
+[Unit]
+Description=PDFX v2 Lean Docling GPU Worker (localhost-only, unprivileged)
+After=network.target pdfx-nvme.service pdfx-imds-block.service
+Requires=pdfx-nvme.service pdfx-imds-block.service
+
+[Service]
+Type=simple
+User=pdfx-worker
+Group=pdfx
+UMask=0007
+WorkingDirectory=/opt/pdfx/worker-v2
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/opt/pdfx
+Environment=XDG_CACHE_HOME=/opt/pdfx/models/cache
+Environment=HF_HOME=/opt/pdfx/models/hf
+Environment=RAPIDOCR_HOME=/opt/pdfx/models/rapidocr
+Environment=HF_HUB_OFFLINE=1
+Environment=TRANSFORMERS_OFFLINE=1
+Environment=DOCLING_NUM_THREADS=4
+Environment=PDFX_PDF_BIN=/opt/pdfx/bin/pdfx-pdf
+Environment=PDFIUM_LIB_PATH=/opt/pdfx/lib/libpdfium.so
+Environment=PDFX_WARMUP_PDF=/opt/pdfx/fixtures/test-sample.pdf
+Environment=WORKER_BIND_HOST=127.0.0.1
+Environment=WORKER_BIND_PORT=8081
+ExecStart=/opt/pdfx/venv/bin/python /opt/pdfx/worker-v2/main.py
+Restart=always
+RestartSec=3
+MemoryMax=11G
+OOMScoreAdjust=500
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
