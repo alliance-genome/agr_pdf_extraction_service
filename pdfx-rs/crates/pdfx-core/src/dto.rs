@@ -107,7 +107,9 @@ pub fn is_valid_download_method(method: &str) -> bool {
 
 pub fn parse_bool_form(raw: Option<&str>, default: bool) -> bool {
     match raw.map(str::trim) {
-        Some(v) if !v.is_empty() => matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
+        Some(v) if !v.is_empty() => {
+            matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "yes" | "on")
+        }
         _ => default,
     }
 }
@@ -156,12 +158,12 @@ pub fn validate_extract_methods(methods_raw: &str, merge: bool) -> Result<Vec<St
         }
     }
 
-    if !merge && !requested.iter().any(|m| m == "docling") {
+    if !merge && requested.iter().any(|m| m != "docling") {
         return Err((
             "unsupported_method_in_v2".to_string(),
             format!(
                 "PDFX v2 uses single-extractor Docling with deterministic font-layer alignment; \
-                 retired single-extractor mode merge=false with methods='{methods_raw}' is not supported. \
+                 retired unmerged extractor mode merge=false with methods='{methods_raw}' is not supported. \
                  Pass merge=true or methods=docling."
             ),
         ));

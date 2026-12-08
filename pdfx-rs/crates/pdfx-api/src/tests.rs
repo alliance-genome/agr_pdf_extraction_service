@@ -27,7 +27,7 @@ use crate::s3::{ArtifactStore, DownloadedObject, MultipartSink};
 use crate::scheduler::execute_claimed_job;
 use crate::scratch::ScratchManager;
 use crate::state::AppState;
-use crate::worker::WorkerClient;
+use crate::worker::{WorkerClient, WorkerError};
 
 // --- In-memory test doubles ---
 
@@ -259,6 +259,28 @@ impl Database for MockDb {
         Ok(true)
     }
 
+    async fn release_job_to_queue(
+        &self,
+        process_id: Uuid,
+        generation: i32,
+    ) -> anyhow::Result<bool> {
+        let mut g = self.inner.lock().unwrap();
+        let Some(job) = g.jobs.get_mut(&process_id) else {
+            return Ok(false);
+        };
+        if job.generation != generation || job.state != "running" || job.cancel_requested {
+            return Ok(false);
+        }
+        job.state = "queued".into();
+        job.generation += 1;
+        job.attempts = (job.attempts - 1).max(0);
+        job.claimed_by = None;
+        if let Some(run) = g.runs.get_mut(&process_id) {
+            run.db_status = "queued".into();
+        }
+        Ok(true)
+    }
+
     async fn request_cancel(&self, process_id: Uuid, reason: &str) -> anyhow::Result<CancelOutcome> {
         let mut g = self.inner.lock().unwrap();
         let Some(run_status) = g.runs.get(&process_id).map(|r| r.db_status.clone()) else {
@@ -443,7 +465,7 @@ impl WorkerClient for MockWorker {
         })
     }
 
-    async fn extract(&self, req: &WorkerExtractRequest) -> anyhow::Result<WorkerExtractResponse> {
+    async fn extract(&self, req: &WorkerExtractRequest) -> Result<WorkerExtractResponse, WorkerError> {
         let out = Path::new(&req.output_dir);
         let docling = out.join("docling.md");
         let merged = out.join("merged.md");
@@ -451,16 +473,25 @@ impl WorkerClient for MockWorker {
         let audit = out.join("audit.json");
         let ndjson = out.join("run.ndjson");
 
-        std::fs::write(&docling, "# Sample Title\n\n*Drosophila melanogaster* gene *dpp*.\n")?;
-        std::fs::write(&merged, "# Sample Title\n\n*Drosophila melanogaster* gene *dpp*.\n")?;
-        std::fs::write(&prov, r#"{"schema_version":"merged-page-provenance-v1","page_ranges":[]}"#)?;
-        std::fs::write(&audit, r#"{"engine":"docling-2.156","llm_cost_usd":0}"#)?;
-        std::fs::write(&ndjson, "{\"event\":\"done\"}\n")?;
+        std::fs::write(&docling, "# Sample Title\n\n*Drosophila melanogaster* gene *dpp*.\n")
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        std::fs::write(&merged, "# Sample Title\n\n*Drosophila melanogaster* gene *dpp*.\n")
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        std::fs::write(&prov, r#"{"schema_version":"merged-page-provenance-v1","page_ranges":[]}"#)
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        std::fs::write(&audit, r#"{"engine":"docling-2.156","llm_cost_usd":0}"#)
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        std::fs::write(&ndjson, "{\"event\":\"done\"}\n")
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
 
         let mut images = Vec::new();
         if req.extract_images {
-            let img_path = out.join("_page_0_Figure_0.png");
-            std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nFAKEPNG")?;
+            let images_dir = out.join("images");
+            std::fs::create_dir_all(&images_dir)
+                .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+            let img_path = images_dir.join("_page_0_Figure_0.png");
+            std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nFAKEPNG")
+                .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
             images.push(WorkerImageOutput {
                 filename: "_page_0_Figure_0.png".into(),
                 local_path: img_path.to_string_lossy().to_string(),
@@ -607,6 +638,29 @@ async fn auth_guard_rejects_missing_header_and_deep_health_verifies_it() {
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let fake_id = Uuid::new_v4();
+    for protected_uri in [
+        format!("/api/v1/extract/{fake_id}"),
+        format!("/api/v1/extract/{fake_id}/download/merged"),
+        format!("/api/v1/extract/{fake_id}/images"),
+        format!("/api/v1/extract/{fake_id}/images/urls"),
+        format!("/api/v1/extract/{fake_id}/images/fig.png"),
+        format!("/api/v1/extract/{fake_id}/artifacts"),
+        format!("/api/v1/extract/{fake_id}/artifacts/urls"),
+        format!("/api/v1/extract/{fake_id}/logs"),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(Request::builder().uri(&protected_uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "endpoint {protected_uri} must require authentication"
+        );
+    }
 
     let deep = app
         .oneshot(Request::builder().uri("/api/v1/health/deep").body(Body::empty()).unwrap())
@@ -1038,5 +1092,188 @@ async fn pg_options_and_cancel_empty_json_and_unauth_extract_order() {
         .unwrap();
     assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
     assert!(store.objects.lock().unwrap().is_empty());
+}
+
+struct UnavailableWorker;
+
+#[async_trait]
+impl WorkerClient for UnavailableWorker {
+    async fn health(&self) -> anyhow::Result<WorkerHealthResponse> {
+        anyhow::bail!("worker down")
+    }
+    async fn extract(&self, _req: &WorkerExtractRequest) -> Result<WorkerExtractResponse, WorkerError> {
+        Err(WorkerError::Unavailable("worker restarted mid-job".into()))
+    }
+    async fn cancel(&self, _process_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn force_restart(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+struct SymlinkAttackWorker {
+    secret_path: std::path::PathBuf,
+}
+
+#[async_trait]
+impl WorkerClient for SymlinkAttackWorker {
+    async fn health(&self) -> anyhow::Result<WorkerHealthResponse> {
+        MockWorker.health().await
+    }
+    async fn extract(&self, req: &WorkerExtractRequest) -> Result<WorkerExtractResponse, WorkerError> {
+        let out = Path::new(&req.output_dir);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&self.secret_path, out.join("docling.md"))
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        std::fs::write(out.join("merged.md"), "# Title\n")
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        std::fs::write(out.join("page_provenance.json"), "{}")
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        std::fs::write(out.join("audit.json"), "{}")
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        std::fs::write(out.join("run.ndjson"), "{}\n")
+            .map_err(|e| WorkerError::ExtractionFailed(e.to_string()))?;
+        Ok(WorkerExtractResponse {
+            status: "succeeded".into(),
+            docling_md_path: self.secret_path.to_string_lossy().to_string(),
+            merged_md_path: out.join("merged.md").to_string_lossy().to_string(),
+            page_provenance_path: out.join("page_provenance.json").to_string_lossy().to_string(),
+            audit_json_path: out.join("audit.json").to_string_lossy().to_string(),
+            run_ndjson_path: out.join("run.ndjson").to_string_lossy().to_string(),
+            images: vec![],
+            consensus_metrics_json: json!({}),
+            page_count: 1,
+            is_scanned: false,
+            rotated_pages: vec![],
+            elapsed_ms: 5.0,
+        })
+    }
+    async fn cancel(&self, _process_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn force_restart(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn worker_unavailable_requeues_without_deleting_s3_and_fenced_commit_keeps_upload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::from_env().unwrap();
+    cfg.auth_disabled = true;
+    cfg.min_free_scratch_bytes = 1024;
+    cfg.scratch_dir = tmp.path().to_path_buf();
+    cfg.instance_id = "i-test-host-a".into();
+
+    let db = Arc::new(MockDb::new());
+    let store = Arc::new(MockStore::new());
+    let auth = Arc::new(CognitoAuth::from_config(&cfg));
+    let scratch = Arc::new(ScratchManager::new(cfg.scratch_dir.clone(), cfg.min_free_scratch_bytes).unwrap());
+    let worker = Arc::new(UnavailableWorker);
+
+    let state = AppState::new(cfg.clone(), auth.clone(), db.clone(), store.clone(), worker, scratch.clone());
+    state.set_worker_ready(true);
+    let app = build_router(Arc::clone(&state));
+
+    let body = multipart_pdf_body("BU1", b"%PDF-1.7\n%%EOF\n", &[("methods", "docling")]);
+    let sub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/extract")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=BU1")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let sub_json = json_body(sub).await;
+    assert_eq!(sub_json["progress"]["stage_display"], "Job queued");
+    let pid_str = sub_json["process_id"].as_str().unwrap().to_string();
+    let pid = Uuid::parse_str(&pid_str).unwrap();
+    let upload_key = format!("pdfx-proxy-queue/payloads/v2/{pid_str}.pdf");
+
+    // Claim and hit WorkerError::Unavailable -> must re-queue, keep S3 upload, and mark worker unready!
+    let claimed = db.claim_next_job("i-test-host-a", 600, 2).await.unwrap().unwrap();
+    execute_claimed_job(&state, claimed).await;
+
+    assert!(!state.is_worker_ready());
+    assert!(store.objects.lock().unwrap().contains_key(&upload_key));
+    let run = db.lookup_run(pid).await.unwrap().unwrap();
+    assert_eq!(run.db_status, "queued");
+
+    // Established host brief recovery -> /api/v1/health returns 200 degraded (not 503)!
+    let recovering = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(recovering.status(), StatusCode::OK);
+    let rec_json = json_body(recovering).await;
+    assert_eq!(rec_json["status"], "degraded");
+    assert_eq!(rec_json["reason"], "worker_recovering");
+
+    // Fenced generation: claim again, bump generation in DB to simulate reaper takeover, then run stale generation -> S3 upload MUST remain!
+    let mut stale_claim = db.claim_next_job("i-test-host-a", 600, 2).await.unwrap().unwrap();
+    stale_claim.generation -= 1; // stale generation!
+    let ok_state = AppState::new(cfg, auth, db.clone(), store.clone(), Arc::new(MockWorker), scratch);
+    execute_claimed_job(&ok_state, stale_claim).await;
+    assert!(store.objects.lock().unwrap().contains_key(&upload_key));
+}
+
+#[tokio::test]
+async fn symlink_escape_from_worker_is_rejected_before_s3_upload() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret_file = tmp.path().join("fake-secret-env");
+    std::fs::write(&secret_file, "DATABASE_URL=secret_do_not_leak\n").unwrap();
+
+    let mut cfg = AppConfig::from_env().unwrap();
+    cfg.auth_disabled = true;
+    cfg.min_free_scratch_bytes = 1024;
+    cfg.scratch_dir = tmp.path().join("scratch");
+    cfg.instance_id = "i-test-host-a".into();
+
+    let db = Arc::new(MockDb::new());
+    let store = Arc::new(MockStore::new());
+    let auth = Arc::new(CognitoAuth::from_config(&cfg));
+    let scratch = Arc::new(ScratchManager::new(cfg.scratch_dir.clone(), cfg.min_free_scratch_bytes).unwrap());
+    let worker = Arc::new(SymlinkAttackWorker { secret_path: secret_file });
+
+    let state = AppState::new(cfg, auth, db.clone(), store.clone(), worker, scratch);
+    state.set_worker_ready(true);
+    let app = build_router(Arc::clone(&state));
+
+    let body = multipart_pdf_body("BS1", b"%PDF-1.7\n%%EOF\n", &[("methods", "docling")]);
+    let sub = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/extract")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=BS1")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pid_str = json_body(sub).await["process_id"].as_str().unwrap().to_string();
+    let pid = Uuid::parse_str(&pid_str).unwrap();
+
+    let claimed = db.claim_next_job("i-test-host-a", 600, 2).await.unwrap().unwrap();
+    execute_claimed_job(&state, claimed).await;
+
+    // Must fail publication and NEVER upload the symlinked secret file to S3!
+    let run = db.lookup_run(pid).await.unwrap().unwrap();
+    assert_eq!(run.db_status, "failed");
+    assert_eq!(run.error_code.as_deref(), Some("publication_failed"));
+    assert!(
+        store
+            .objects
+            .lock()
+            .unwrap()
+            .keys()
+            .all(|k| !k.ends_with("/docling.md"))
+    );
 }
 

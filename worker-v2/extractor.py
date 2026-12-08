@@ -315,8 +315,10 @@ class DoclingV2Engine:
                 check_cancel()
                 stage("seal_provenance", 85)
 
-                # Step 5: Strip <pdfxseg> sentinels and validate Alliance Markdown hard gate
+                # Step 5: Strip <pdfxseg> sentinels and validate non-empty + Alliance Markdown hard gate
                 final_md, raw_spans = strip_segments_with_spans(marked_final_md, segments)
+                if not final_md.strip():
+                    raise RuntimeError("Extraction produced empty Markdown output")
 
                 abc_report = abc_markdown_report(final_md)
                 hard_reasons = hard_abc_validation_reasons(final_md)

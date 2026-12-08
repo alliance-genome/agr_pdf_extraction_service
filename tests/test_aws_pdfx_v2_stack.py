@@ -59,6 +59,20 @@ def test_v2_iam_policy_excludes_wildcard_and_v1_secrets():
         assert "database-url-migrate" not in res
         assert "openai" not in res.lower()
 
+    # Must explicitly Deny v1 backend-env & database-url-migrate (overriding AmazonSSMManagedInstanceCore!)
+    deny_stmt = next(
+        s
+        for s in statements
+        if isinstance(s, dict) and s.get("Sid") == "ExplicitlyDenyV1SecretsAndMigrationCredentials"
+    )
+    assert deny_stmt["Effect"] == "Deny"
+    deny_resources = _flatten_strings(deny_stmt["Resource"])
+    assert any("backend-env" in r for r in deny_resources)
+    assert any("database-url-migrate" in r for r in deny_resources)
+
+    # DnsRecord must be gated on ShouldCreateDnsRecord for safe cutover reuse
+    assert tpl["Resources"]["DnsRecord"]["Condition"] == "ShouldCreateDnsRecord"
+
     # DeleteObject / AbortMultipartUpload MUST be scoped ONLY to v2 queue uploads, never audit history
     del_stmt = next(
         s for s in statements if isinstance(s, dict) and s.get("Sid") == "DeleteOnlyV2QueueUploadsNeverAuditHistory"

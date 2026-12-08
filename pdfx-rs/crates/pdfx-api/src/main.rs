@@ -153,19 +153,41 @@ async fn fetch_sentry_dsn_from_secrets_manager(
         .load()
         .await;
     let client = aws_sdk_secretsmanager::Client::new(&aws_cfg);
-    let resp = tokio::time::timeout(
+    let resp = match tokio::time::timeout(
         Duration::from_secs(3),
         client.get_secret_value().secret_id(secret_id).send(),
     )
     .await
-    .ok()?
-    .ok()?;
-    let secret_str = resp.secret_string()?;
-    let parsed: serde_json::Value = serde_json::from_str(secret_str).ok()?;
-    parsed
-        .get("projects")?
-        .get(project)?
-        .get("dsn_private_vpc")?
-        .as_str()
-        .map(ToOwned::to_owned)
+    {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
+            tracing::warn!(secret_id, error = %err, "Failed reading Sentry runtime secret from Secrets Manager");
+            return None;
+        }
+        Err(_) => {
+            tracing::warn!(secret_id, "Timed out reading Sentry runtime secret from Secrets Manager");
+            return None;
+        }
+    };
+    let Some(secret_str) = resp.secret_string() else {
+        tracing::warn!(secret_id, "Sentry runtime secret had no string payload");
+        return None;
+    };
+    let parsed: serde_json::Value = match serde_json::from_str(secret_str) {
+        Ok(v) => v,
+        Err(_) => {
+            tracing::warn!(secret_id, "Sentry runtime secret was not valid JSON");
+            return None;
+        }
+    };
+    let dsn = parsed
+        .get("projects")
+        .and_then(|p| p.get(project))
+        .and_then(|p| p.get("dsn_private_vpc"))
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+    if dsn.is_none() {
+        tracing::warn!(secret_id, project, "Sentry runtime secret missing project dsn_private_vpc");
+    }
+    dsn
 }

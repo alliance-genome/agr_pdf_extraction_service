@@ -7,7 +7,8 @@ use clap::{Parser, Subcommand};
 
 use pdfx_pdf::italicizer::{align_italics_to_markdown, extract_pdf_tokens};
 use pdfx_pdf::normalize::{
-    normalize_docling_soft_hyphens, normalize_h1_headings, normalize_trailing_newline,
+    normalize_docling_soft_hyphens, normalize_h1_headings, normalize_pipe_tables,
+    normalize_trailing_newline,
 };
 use pdfx_pdf::pdfium_loader::load_pdfium;
 use pdfx_pdf::prep::inspect_and_prepare;
@@ -61,6 +62,7 @@ fn main() -> Result<()> {
                 .with_context(|| format!("Failed to read {}", input_md.display()))?;
             let (mut md_out, shy_stats) = normalize_docling_soft_hyphens(&md_in);
             md_out = normalize_h1_headings(&md_out);
+            md_out = normalize_pipe_tables(&md_out);
             md_out = normalize_trailing_newline(&md_out);
             fs::write(&output_md, md_out.as_bytes())
                 .with_context(|| format!("Failed to write {}", output_md.display()))?;
@@ -95,6 +97,7 @@ fn main() -> Result<()> {
             md_out = norm_md;
             if !raw_md {
                 md_out = normalize_h1_headings(&md_out);
+                md_out = normalize_pipe_tables(&md_out);
                 md_out = normalize_trailing_newline(&md_out);
             }
             fs::write(&output_md, md_out.as_bytes())

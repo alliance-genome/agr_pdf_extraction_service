@@ -240,6 +240,11 @@ pub trait Database: Send + Sync {
         generation: i32,
         reason: &str,
     ) -> anyhow::Result<bool>;
+    async fn release_job_to_queue(
+        &self,
+        process_id: Uuid,
+        generation: i32,
+    ) -> anyhow::Result<bool>;
     async fn request_cancel(&self, process_id: Uuid, reason: &str) -> anyhow::Result<CancelOutcome>;
     async fn reap_stale_jobs(
         &self,
@@ -321,7 +326,12 @@ impl Database for PostgresDatabase {
             )
             VALUES (
                 $1, 'queued', 1, 0, $2, $3,
-                jsonb_build_object('stage', 'queued', 'display', 'Job queued', 'percent', 0),
+                jsonb_build_object(
+                    'stage', 'queued',
+                    'display', 'Job queued',
+                    'stage_display', 'Job queued',
+                    'percent', 0
+                ),
                 NOW(),
                 NOW() + ($4 * INTERVAL '1 second')
             )
@@ -476,7 +486,7 @@ impl Database for PostgresDatabase {
         let prev_attempts: i32 = row.try_get("attempts")?;
         let next_generation = prev_generation + 1;
         let next_attempts = prev_attempts + 1;
-        let timeout_secs = job_timeout_seconds as i64;
+        let timeout_secs = (job_timeout_seconds as i64).saturating_add(120);
 
         sqlx::query(
             r#"
@@ -490,6 +500,7 @@ impl Database for PostgresDatabase {
                 progress_json = jsonb_build_object(
                     'stage', 'extracting',
                     'display', 'Running Docling extraction',
+                    'stage_display', 'Running Docling extraction',
                     'percent', 10
                 )
             WHERE process_id = $1
@@ -543,6 +554,7 @@ impl Database for PostgresDatabase {
         let progress = json!({
             "stage": stage,
             "display": stage,
+            "stage_display": stage,
             "percent": progress_percent,
         });
         let row = sqlx::query(
@@ -586,6 +598,7 @@ impl Database for PostgresDatabase {
                 progress_json = jsonb_build_object(
                     'stage', 'complete',
                     'display', 'Extraction complete',
+                    'stage_display', 'Extraction complete',
                     'percent', 100
                 )
             WHERE process_id = $1
@@ -700,7 +713,7 @@ impl Database for PostgresDatabase {
     ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
 
-        let job_updated = sqlx::query(
+        let row = sqlx::query(
             r#"
             UPDATE pdfx_v2_job
             SET state = 'cancelled',
@@ -711,19 +724,20 @@ impl Database for PostgresDatabase {
               AND generation = $2
               AND state = 'running'
               AND cancel_requested_at IS NOT NULL
+            RETURNING COALESCE(cancel_reason, $3) AS final_reason
             "#,
         )
         .bind(process_id)
         .bind(generation)
         .bind(reason)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+        .fetch_optional(&mut *tx)
+        .await?;
 
-        if job_updated != 1 {
+        let Some(row) = row else {
             tx.rollback().await?;
             return Ok(false);
-        }
+        };
+        let final_reason: String = row.try_get("final_reason")?;
 
         sqlx::query(
             r#"
@@ -737,7 +751,61 @@ impl Database for PostgresDatabase {
             "#,
         )
         .bind(process_id)
-        .bind(reason)
+        .bind(&final_reason)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn release_job_to_queue(
+        &self,
+        process_id: Uuid,
+        generation: i32,
+    ) -> anyhow::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+
+        let updated = sqlx::query(
+            r#"
+            UPDATE pdfx_v2_job
+            SET state = 'queued',
+                generation = generation + 1,
+                attempts = GREATEST(attempts - 1, 0),
+                claimed_by = NULL,
+                heartbeat_at = NULL,
+                progress_json = jsonb_build_object(
+                    'stage', 'queued',
+                    'display', 'Re-queued while worker recovers',
+                    'stage_display', 'Re-queued while worker recovers',
+                    'percent', 0
+                )
+            WHERE process_id = $1
+              AND generation = $2
+              AND state = 'running'
+              AND cancel_requested_at IS NULL
+            "#,
+        )
+        .bind(process_id)
+        .bind(generation)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+
+        if updated != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        sqlx::query(
+            r#"
+            UPDATE extraction_run
+            SET status = 'queued'
+            WHERE process_id = $1
+              AND status NOT IN ('succeeded', 'failed', 'cancelled')
+            "#,
+        )
+        .bind(process_id)
         .execute(&mut *tx)
         .await?;
 
@@ -747,6 +815,18 @@ impl Database for PostgresDatabase {
 
     async fn request_cancel(&self, process_id: Uuid, reason: &str) -> anyhow::Result<CancelOutcome> {
         let mut tx = self.pool.begin().await?;
+
+        // Lock pdfx_v2_job BEFORE extraction_run to match claim/complete lock ordering and prevent deadlocks.
+        let job_row = sqlx::query(
+            r#"
+            SELECT state, claimed_by FROM pdfx_v2_job
+            WHERE process_id = $1
+            FOR UPDATE
+            "#,
+        )
+        .bind(process_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
         let run_row = sqlx::query(
             r#"
@@ -771,17 +851,6 @@ impl Database for PostgresDatabase {
                 public_status: map_public_status(&db_status),
             });
         }
-
-        let job_row = sqlx::query(
-            r#"
-            SELECT state, claimed_by FROM pdfx_v2_job
-            WHERE process_id = $1
-            FOR UPDATE
-            "#,
-        )
-        .bind(process_id)
-        .fetch_optional(&mut *tx)
-        .await?;
 
         match job_row {
             Some(jrow) => {
@@ -937,6 +1006,7 @@ impl Database for PostgresDatabase {
                         progress_json = jsonb_build_object(
                             'stage', 'queued',
                             'display', 'Re-queued after worker restart',
+                            'stage_display', 'Re-queued after worker restart',
                             'percent', 0
                         )
                     WHERE process_id = $1
@@ -976,6 +1046,41 @@ impl Database for PostgresDatabase {
                 .await?;
                 report.failed += 1;
             }
+        }
+
+        // Also expire queued jobs older than 6 days (before S3 7-day queue payload lifecycle deletion).
+        let expired_queued = sqlx::query(
+            r#"
+            SELECT process_id
+            FROM pdfx_v2_job
+            WHERE state = 'queued'
+              AND created_at < NOW() - INTERVAL '6 days'
+            FOR UPDATE SKIP LOCKED
+            "#,
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        for row in expired_queued {
+            let process_id: Uuid = row.try_get("process_id")?;
+            sqlx::query("UPDATE pdfx_v2_job SET state = 'failed' WHERE process_id = $1")
+                .bind(process_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                r#"
+                UPDATE extraction_run
+                SET status = 'failed',
+                    ended_at = NOW(),
+                    error_code = 'queue_expired',
+                    error_message = 'Queued extraction expired before processing'
+                WHERE process_id = $1 AND status NOT IN ('succeeded', 'failed', 'cancelled')
+                "#,
+            )
+            .bind(process_id)
+            .execute(&mut *tx)
+            .await?;
+            report.failed += 1;
         }
 
         tx.commit().await?;

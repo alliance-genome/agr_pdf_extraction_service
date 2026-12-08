@@ -112,7 +112,7 @@ impl AppConfig {
             artifact_s3_prefix,
             queue_s3_prefix,
             artifact_url_ttl_seconds: env_parse("ARTIFACT_URL_TTL_SECONDS", 3_600)?,
-            image_url_ttl_seconds: env_parse("IMAGE_URL_TTL_SECONDS", 900)?,
+            image_url_ttl_seconds: env_parse("IMAGE_URL_TTL_SECONDS", 3_600)?,
             image_retention_ttl_seconds: env_parse("IMAGE_RETENTION_TTL_SECONDS", 604_800)?,
             auth_disabled: env_bool("PDFX_AUTH_DISABLED", false),
             cognito_region: env_nonempty("COGNITO_REGION").unwrap_or(aws_region),
@@ -130,10 +130,10 @@ impl AppConfig {
                 "MIN_FREE_SCRATCH_BYTES",
                 2 * 1024 * 1024 * 1024_u64,
             )?,
-            job_timeout_seconds: env_parse("JOB_TIMEOUT_SECONDS", 600)?,
+            job_timeout_seconds: env_parse("JOB_TIMEOUT_SECONDS", 2_100)?,
             heartbeat_stale_seconds: env_parse("HEARTBEAT_STALE_SECONDS", 120)?,
             max_job_attempts: env_parse("MAX_JOB_ATTEMPTS", 2)?,
-            status_error_message_max_chars: env_parse("STATUS_ERROR_MESSAGE_MAX_CHARS", 1_000)?,
+            status_error_message_max_chars: env_parse("STATUS_ERROR_MESSAGE_MAX_CHARS", 4_000)?,
             worker_base_url: env_nonempty("WORKER_BASE_URL")
                 .unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
                 .trim_end_matches('/')

@@ -142,6 +142,8 @@ impl CognitoAuth {
         let mut validation = Validation::new(Algorithm::RS256);
         validation.validate_aud = false; // M2M client_credentials tokens have no `aud`
         validation.validate_exp = true;
+        validation.validate_nbf = true;
+        validation.set_required_spec_claims(&["exp", "iss"]);
         validation.leeway = 0; // Exact v1 parity (no clock slack)
         validation.set_issuer(&[&self.issuer]);
 

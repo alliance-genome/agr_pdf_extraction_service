@@ -27,7 +27,13 @@ Parameters:
     Default: 115
     MinValue: 1
     MaxValue: 50000
-    Description: Unique ALB HTTPS listener rule priority (v1 uses 110; v2 staging uses 115).
+    Description: Unique ALB HTTPS listener rule priority (v1 uses 100; v2 staging uses 115).
+
+  CreateDnsRecord:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Whether to create the Route53 Alias record (set false when reusing an existing DNS record).
 
   AmiId:
     Type: AWS::EC2::Image::Id
@@ -139,6 +145,7 @@ Conditions:
   HasSsmEndpointSg: !Not [!Equals [!Ref SsmEndpointSecurityGroupId, ""]]
   HasSecretsManagerEndpointSg: !Not [!Equals [!Ref SecretsManagerEndpointSecurityGroupId, ""]]
   HasAlertTopic: !Not [!Equals [!Ref AlertTopicArn, ""]]
+  ShouldCreateDnsRecord: !Equals [!Ref CreateDnsRecord, "true"]
 
 Resources:
   # --- Dedicated Least-Privilege Host Security Group ---
@@ -246,6 +253,17 @@ Resources:
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
+              - Sid: ExplicitlyDenyV1SecretsAndMigrationCredentials
+                Effect: Deny
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/backend-env"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/backend-env/*"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/database-url-migrate"
+                  - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${SharedSsmPath}/database-url-migrate/*"
               - Sid: ReadExplicitSafeSsmParametersOnly
                 Effect: Allow
                 Action:
@@ -403,6 +421,7 @@ Resources:
 
   DnsRecord:
     Type: AWS::Route53::RecordSet
+    Condition: ShouldCreateDnsRecord
     Properties:
       HostedZoneId: !Ref PublicHostedZoneId
       Name: !Ref DomainName
@@ -473,7 +492,6 @@ Resources:
           Fn::Base64: !Sub |
             #!/usr/bin/env bash
             set -euo pipefail
-            sed -i 's/chown pdfx-api:pdfx-api/chown pdfx-api:pdfx/' /opt/pdfx/bin/load_ssm_env.sh || true
             mkdir -p /etc/systemd/system/pdfx-env.service.d
             cat > /etc/systemd/system/pdfx-env.service.d/override.conf <<'EOF'
             [Service]
@@ -482,7 +500,8 @@ Resources:
             Environment=PDFX_V2_SSM_PREFIX=/${V2SsmPath}
             EOF
             systemctl daemon-reload
-            systemctl restart pdfx-nvme.service pdfx-imds-block.service pdfx-env.service pdfx-worker.service pdfx-api.service
+            systemctl start pdfx-nvme.service pdfx-imds-block.service
+            systemctl enable --now pdfx-env.service pdfx-api.service
 
   HostAutoScalingGroup:
     Type: AWS::AutoScaling::AutoScalingGroup

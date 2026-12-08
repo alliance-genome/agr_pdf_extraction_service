@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -72,7 +73,34 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(get_extraction_artifact_urls),
         )
         .route("/api/v1/extract/{process_id}/logs", get(get_extraction_logs))
+        .layer(middleware::from_fn(capture_5xx_to_sentry))
         .with_state(state)
+}
+
+async fn capture_5xx_to_sentry(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().to_string();
+    let resp = next.run(req).await;
+    let status = resp.status();
+    if status.is_server_error() && !path.starts_with("/api/v1/health") {
+        let route_group = if path.starts_with("/api/v1/extract") {
+            "/api/v1/extract/*"
+        } else {
+            path.as_str()
+        };
+        sentry::with_scope(
+            |scope| {
+                scope.set_tag("pdfx.component", "api");
+                scope.set_tag("http.method", &method);
+                scope.set_tag("http.route", route_group);
+                scope.set_tag("http.status_code", status.as_u16().to_string());
+            },
+            || {
+                sentry::capture_message("PDFX HTTP 5xx response", sentry::Level::Error);
+            },
+        );
+    }
+    resp
 }
 
 fn auth_header(headers: &HeaderMap) -> Option<&str> {
@@ -99,12 +127,15 @@ async fn health_live() -> Json<Value> {
 // Once warm, returns 200 with `status: "healthy" | "degraded"`, `ec2: "ready" | "busy"`, `state: "ready" | "busy"`
 // satisfying both ALB health checks and `agr_ai_curation/backend/src/api/documents.py`!
 
+const WORKER_RECOVERY_GRACE_SECS: u64 = 120;
+
 async fn health(State(state): State<Arc<AppState>>) -> Response {
     let summary = state.db.queue_summary().await.ok();
     let db_ok = summary.is_some();
     let q = summary.unwrap_or_default();
 
     let worker_ready = state.is_worker_ready();
+    let ever_ready = state.has_ever_been_ready();
     let accepting = state.is_accepting();
     let local_active = state.local_active_jobs.load(Ordering::Acquire);
     let busy = local_active > 0 || q.running_count > 0;
@@ -127,12 +158,39 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     }
 
     if !worker_ready {
+        let unready_secs = state.unready_elapsed_secs().unwrap_or(0);
+        // Once this host has warmed up at least once, return 200 degraded during a bounded
+        // recovery window so a routine worker restart (cancel/timeout/OOM) doesn't trigger
+        // ASG termination of our sole GPU instance.
+        if ever_ready && unready_secs <= WORKER_RECOVERY_GRACE_SECS {
+            let body = json!({
+                "proxy": "ok",
+                "status": "degraded",
+                "state": "busy",
+                "ec2": "busy",
+                "reason": "worker_recovering",
+                "gpu_healthy": false,
+                "gpu_busy": true,
+                "gpu_accepting_submissions": db_ok,
+                "queue_depth": q.queued_count,
+                "queue_durable": true,
+                "active_jobs": local_active,
+                "active_backend_jobs": q.running_count,
+                "version": "2.0",
+            });
+            return (StatusCode::OK, Json(body)).into_response();
+        }
+        let reason = if ever_ready {
+            "worker_recovery_timeout"
+        } else {
+            "worker_warming_up"
+        };
         let body = json!({
             "proxy": "ok",
             "status": "degraded",
             "state": "starting",
             "ec2": "starting",
-            "reason": "worker_warming_up",
+            "reason": reason,
             "gpu_healthy": false,
             "gpu_accepting_submissions": false,
             "queue_depth": q.queued_count,
@@ -213,8 +271,10 @@ async fn health_deep(State(state): State<Arc<AppState>>) -> Json<Value> {
         }
     };
 
-    let db_ok = state.db.ping().await.is_ok();
-    let q = state.db.queue_summary().await.unwrap_or_default();
+    let ping_ok = state.db.ping().await.is_ok();
+    let summary = state.db.queue_summary().await.ok();
+    let db_ok = ping_ok && summary.is_some();
+    let q = summary.unwrap_or_default();
     let worker_health = state.worker.health().await;
     let (downstream_ok, downstream_status, downstream_error) = match worker_health {
         Ok(wh) if wh.ready && (wh.cuda_available || state.config.allow_cpu_dev) => {
@@ -354,6 +414,7 @@ async fn wake(
 // --- 7. POST /api/v1/extract ---
 
 const MAX_FORM_FIELD_BYTES: usize = 4096;
+const MAX_FORM_FIELDS: usize = 32;
 
 async fn read_capped_form_field(
     field: &mut axum::extract::multipart::Field<'_>,
@@ -425,9 +486,9 @@ async fn submit_extraction(
         ));
     }
 
-    // 5. Atomic NVMe scratch reservation (reserve declared_len or conservative 64 MiB default)
+    // 5. Atomic NVMe scratch reservation (reserve declared_len or worst-case MAX_UPLOAD_BYTES for chunked bodies)
     let reserve_bytes = declared_len
-        .unwrap_or(64 * 1024 * 1024)
+        .unwrap_or(MAX_UPLOAD_BYTES)
         .min(MAX_UPLOAD_BYTES);
     let _scratch_reservation = state.scratch.try_reserve(reserve_bytes)?;
 
@@ -558,6 +619,11 @@ async fn submit_extraction(
                 upload_completed_in_s3 = true;
                 source_pdf_md5 = hex::encode(md5.finalize());
             } else {
+                if form_fields.len() >= MAX_FORM_FIELDS {
+                    return Err(ApiError::bad_request(
+                        "Too many multipart form fields",
+                    ));
+                }
                 let val = read_capped_form_field(&mut field, &name).await?;
                 form_fields.insert(name, val);
             }
@@ -698,6 +764,7 @@ async fn submit_extraction(
             "progress": {
                 "stage": "queued",
                 "display": display,
+                "stage_display": display,
                 "percent": 0,
             }
         })),
@@ -827,16 +894,11 @@ async fn cancel_extraction(
 
 // --- Artifact helpers ---
 
-async fn lookup_artifact_run(
+async fn lookup_artifact_run_authed(
     state: &AppState,
     raw_id: &str,
-    headers: &HeaderMap,
     require_completed: bool,
 ) -> Result<RunRecord, ApiError> {
-    state
-        .auth
-        .validate_authorization(auth_header(headers))
-        .await?;
     let process_id = parse_process_id(raw_id)?;
     let run = state
         .db
@@ -849,6 +911,19 @@ async fn lookup_artifact_run(
         return Err(ApiError::conflict("Job not complete yet"));
     }
     Ok(run)
+}
+
+async fn lookup_artifact_run(
+    state: &AppState,
+    raw_id: &str,
+    headers: &HeaderMap,
+    require_completed: bool,
+) -> Result<RunRecord, ApiError> {
+    state
+        .auth
+        .validate_authorization(auth_header(headers))
+        .await?;
+    lookup_artifact_run_authed(state, raw_id, require_completed).await
 }
 
 fn stream_response(obj: DownloadedObject) -> Response {
@@ -900,7 +975,7 @@ async fn download_extraction_output(
         return Err(ApiError::bad_request("Invalid method"));
     }
 
-    let run = lookup_artifact_run(&state, &raw_id, &headers, true).await?;
+    let run = lookup_artifact_run_authed(&state, &raw_id, true).await?;
     let key = run
         .artifacts_json
         .as_ref()

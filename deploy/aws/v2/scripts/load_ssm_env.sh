@@ -51,6 +51,8 @@ SENTRY_PROJECT="$(get_ssm "${V2_PREFIX}/sentry-project" false false)"
 SENTRY_ENVIRONMENT="$(get_ssm "${V2_PREFIX}/sentry-environment" false false)"
 SENTRY_ALLOW_INSECURE_DSN="$(get_ssm "${V2_PREFIX}/sentry-allow-insecure-dsn" false false)"
 
+RELEASE_SHA="$(cat /opt/pdfx/release 2>/dev/null || echo v2)"
+
 TMP_FILE="${OUT_FILE}.tmp.$$"
 cat > "${TMP_FILE}" <<EOF
 AWS_REGION=${REGION}
@@ -69,9 +71,13 @@ COGNITO_ACCEPTED_CLIENT_IDS=${COGNITO_ACCEPTED_CLIENT_IDS}
 SCRATCH_DIR=/var/lib/pdfx/scratch
 WORKER_BASE_URL=http://127.0.0.1:8081
 WORKER_RESTART_COMMAND=sudo -n /bin/systemctl restart pdfx-worker.service
+JOB_TIMEOUT_SECONDS=2100
+IMAGE_URL_TTL_SECONDS=3600
+STATUS_ERROR_MESSAGE_MAX_CHARS=4000
 SENTRY_RUNTIME_SECRET_ID=${SENTRY_RUNTIME_SECRET_ID}
 SENTRY_PROJECT=${SENTRY_PROJECT:-pdfx-prod}
 SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT:-prod}
+SENTRY_RELEASE=pdfx@${RELEASE_SHA}
 SENTRY_ALLOW_INSECURE_DSN=${SENTRY_ALLOW_INSECURE_DSN:-true}
 EOF
 

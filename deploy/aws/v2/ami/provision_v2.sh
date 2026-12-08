@@ -134,6 +134,9 @@ for unit in pdfx-nvme.service pdfx-imds-block.service pdfx-env.service pdfx-work
   sudo install -m 0644 "${SRC}/systemd/${unit}" "/etc/systemd/system/${unit}"
 done
 
+echo "${GIT_SHA:-dev}" | sudo tee /opt/pdfx/release >/dev/null
+sudo chmod 0644 /opt/pdfx/release
+
 sudo chown -R root:pdfx /opt/pdfx
 sudo chmod -R g+rX /opt/pdfx
 sudo chown -R pdfx-worker:pdfx /opt/pdfx/models
@@ -142,7 +145,8 @@ sudo chmod 0770 /var/lib/pdfx/scratch
 
 sudo systemctl daemon-reload
 sudo systemctl disable dlami-nvme.service 2>/dev/null || true
-sudo systemctl enable pdfx-nvme.service pdfx-imds-block.service pdfx-env.service pdfx-worker.service pdfx-api.service
+# Enable host prep + GPU worker at boot; UserData writes stack-specific SSM prefix overrides and enables pdfx-env + pdfx-api.
+sudo systemctl enable pdfx-nvme.service pdfx-imds-block.service pdfx-worker.service
 
 echo "==> [8/8] Clean build caches to keep AMI lean"
 rm -rf "${SRC}" "${HOME}/.cargo" "${HOME}/.rustup"

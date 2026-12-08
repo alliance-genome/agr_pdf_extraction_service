@@ -3,10 +3,33 @@ use std::time::Duration;
 use async_trait::async_trait;
 use pdfx_core::dto::{WorkerExtractRequest, WorkerExtractResponse, WorkerHealthResponse};
 
+#[derive(Debug, Clone)]
+pub enum WorkerError {
+    /// Worker process crashed, restarted, unreachable, or temporarily busy (HTTP 409/502/503/504).
+    /// Callers MUST re-queue the job without deleting the durable S3 upload.
+    Unavailable(String),
+    /// Worker cooperatively cancelled the job (HTTP 499).
+    Cancelled,
+    /// Worker returned a permanent extraction error (e.g., invalid/corrupt PDF or ABC gate failure).
+    ExtractionFailed(String),
+}
+
+impl std::fmt::Display for WorkerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkerError::Unavailable(msg) => write!(f, "worker unavailable: {msg}"),
+            WorkerError::Cancelled => write!(f, "worker cancelled job"),
+            WorkerError::ExtractionFailed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for WorkerError {}
+
 #[async_trait]
 pub trait WorkerClient: Send + Sync {
     async fn health(&self) -> anyhow::Result<WorkerHealthResponse>;
-    async fn extract(&self, req: &WorkerExtractRequest) -> anyhow::Result<WorkerExtractResponse>;
+    async fn extract(&self, req: &WorkerExtractRequest) -> Result<WorkerExtractResponse, WorkerError>;
     async fn cancel(&self, process_id: &str) -> anyhow::Result<()>;
     async fn force_restart(&self) -> anyhow::Result<()>;
 }
@@ -50,20 +73,34 @@ impl WorkerClient for HttpWorkerClient {
         Ok(resp.json::<WorkerHealthResponse>().await?)
     }
 
-    async fn extract(&self, req: &WorkerExtractRequest) -> anyhow::Result<WorkerExtractResponse> {
+    async fn extract(&self, req: &WorkerExtractRequest) -> Result<WorkerExtractResponse, WorkerError> {
         let resp = self
             .extract_http
             .post(format!("{}/internal/extract", self.base_url))
             .json(req)
             .send()
-            .await?;
+            .await
+            .map_err(|e| WorkerError::Unavailable(format!("worker transport error: {e}")))?;
 
         let status = resp.status();
+        if status.as_u16() == 499 {
+            return Err(WorkerError::Cancelled);
+        }
+        if matches!(status.as_u16(), 409 | 502 | 503 | 504) {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(WorkerError::Unavailable(format!(
+                "worker returned HTTP {status}: {body}"
+            )));
+        }
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
-            anyhow::bail!("worker returned HTTP {status}: {body}");
+            return Err(WorkerError::ExtractionFailed(format!(
+                "worker returned HTTP {status}: {body}"
+            )));
         }
-        Ok(resp.json::<WorkerExtractResponse>().await?)
+        resp.json::<WorkerExtractResponse>()
+            .await
+            .map_err(|e| WorkerError::ExtractionFailed(format!("invalid worker response JSON: {e}")))
     }
 
     async fn cancel(&self, process_id: &str) -> anyhow::Result<()> {

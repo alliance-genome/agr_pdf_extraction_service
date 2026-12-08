@@ -12,7 +12,11 @@ static COORD_WORD_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static H1_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^# [^\n]+").unwrap());
-static H2_TO_H6_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{2,6} ").unwrap());
+static ANY_HEADING_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6} ").unwrap());
+static PIPE_ROW_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\|.*\|[ \t]*\r?\n?$").unwrap());
+static PIPE_SEP_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\|(?:[ \t]*:?-{2,}:?[ \t]*\|)+[ \t]*\r?\n?$").unwrap());
+static PIPE_SHORT_DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?P<l>\|[ \t]*:?)-{1,2}(?P<r>:?[ \t]*\|)").unwrap());
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct SoftHyphenStats {
@@ -88,30 +92,84 @@ pub fn normalize_docling_soft_hyphens(markdown: &str) -> (String, SoftHyphenStat
 }
 
 /// Text-preserving Alliance Markdown H1 hygiene (`S01` / `S02` prevention):
-/// - If no `# ` H1 exists in the document, promote the first `## `..`###### ` heading to `# `.
-/// - If multiple `# ` H1s exist, demote the 2nd and later `# ` headings to `## ` (prevents hard `S01` error).
+/// - Promotes the FIRST heading of any level (`# `..`###### `) to `# ` (prevents `S02` when
+///   a running/category `## RESEARCH ARTICLE` heading appears before `# Title`).
+/// - Demotes any subsequent `# ` heading to `## ` (prevents hard `S01` error).
 ///
 /// Never alters heading text or reorders sections.
 pub fn normalize_h1_headings(markdown: &str) -> String {
     let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
-    let has_h1 = lines.iter().any(|ln| H1_LINE.is_match(ln));
     let mut h1_seen = false;
     let mut out = String::with_capacity(markdown.len() + 16);
 
     for ln in lines {
-        if !has_h1 && !h1_seen && H2_TO_H6_LINE.is_match(ln) {
-            out.push_str(&H2_TO_H6_LINE.replace(ln, "# "));
+        if !h1_seen && ANY_HEADING_LINE.is_match(ln) {
+            out.push_str(&ANY_HEADING_LINE.replace(ln, "# "));
             h1_seen = true;
-        } else if has_h1 && H1_LINE.is_match(ln) {
-            if !h1_seen {
-                out.push_str(ln);
-                h1_seen = true;
-            } else {
-                out.push('#');
-                out.push_str(ln);
-            }
+        } else if h1_seen && H1_LINE.is_match(ln) {
+            out.push('#');
+            out.push_str(ln);
         } else {
             out.push_str(ln);
+        }
+    }
+    out
+}
+
+/// Text-preserving Alliance Markdown `S07` pipe-table hygiene:
+/// - Widens 2-dash separator cells (`|--|`) to 3-dash (`|---|`) required by `agr-abc-document-parsers`.
+/// - For any contiguous block of `^|...|` lines lacking a separator row, inserts a standard
+///   `| --- | ... |` separator immediately after the first row (matching v1 `document_skeleton.py`).
+pub fn normalize_pipe_tables(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(markdown.len() + 64);
+    let mut i = 0;
+
+    while i < lines.len() {
+        if !PIPE_ROW_LINE.is_match(lines[i]) {
+            out.push_str(lines[i]);
+            i += 1;
+            continue;
+        }
+
+        let start = i;
+        while i < lines.len() && PIPE_ROW_LINE.is_match(lines[i]) {
+            i += 1;
+        }
+        let block = &lines[start..i];
+        let has_sep = block.iter().any(|ln| PIPE_SEP_LINE.is_match(ln));
+
+        if has_sep {
+            for ln in block {
+                if PIPE_SEP_LINE.is_match(ln) {
+                    // Widen any 1-2 dash cells like `|--|` to `|---|`
+                    let mut fixed = ln.to_string();
+                    while PIPE_SHORT_DASH.is_match(&fixed) {
+                        fixed = PIPE_SHORT_DASH
+                            .replace_all(&fixed, "${l}---${r}")
+                            .into_owned();
+                    }
+                    out.push_str(&fixed);
+                } else {
+                    out.push_str(ln);
+                }
+            }
+        } else {
+            // Insert a matching `| --- | ... |` separator right after the first row of the block.
+            let first = block[0];
+            let col_count = first.trim().matches('|').count().saturating_sub(1).max(1);
+            out.push_str(first);
+            if !first.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('|');
+            for _ in 0..col_count {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+            for ln in &block[1..] {
+                out.push_str(ln);
+            }
         }
     }
     out
@@ -154,5 +212,27 @@ mod tests {
 
         let md2 = "# First\n\n# Second\n";
         assert_eq!(normalize_h1_headings(md2), "# First\n\n## Second\n");
+
+        // Pre-title H2 before H1 (S02 prevention)
+        let md3 = "## RESEARCH ARTICLE\n\n# Main Title\n\n## Methods\n";
+        assert_eq!(
+            normalize_h1_headings(md3),
+            "# RESEARCH ARTICLE\n\n## Main Title\n\n## Methods\n"
+        );
+    }
+
+    #[test]
+    fn repairs_s07_pipe_tables_without_separator_and_short_dashes() {
+        let single_row = "# Title\n\n| Gene | Score |\n\nBody.\n";
+        assert_eq!(
+            normalize_pipe_tables(single_row),
+            "# Title\n\n| Gene | Score |\n| --- | --- |\n\nBody.\n"
+        );
+
+        let short_sep = "| A | B |\n|--|--|\n| 1 | 2 |\n";
+        assert_eq!(
+            normalize_pipe_tables(short_sep),
+            "| A | B |\n|---|---|\n| 1 | 2 |\n"
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -22,6 +22,13 @@ pub struct AppState {
 
     /// Set to `true` once `pdfx-worker` completes GPU warmup (or immediately in test harnesses).
     pub worker_ready: AtomicBool,
+    /// Tracks whether `pdfx-worker` reports an active extraction in progress.
+    pub worker_busy: AtomicBool,
+    /// Latched to `true` the first time this host's worker reaches ready state.
+    /// Allows brief recovery restarts without immediately failing ALB target health checks.
+    pub ever_ready: AtomicBool,
+    /// Timestamp when `worker_ready` transitioned from `true` to `false`.
+    pub unready_since: Mutex<Option<Instant>>,
     /// Set to `false` on SIGTERM to drain cleanly before shutdown.
     pub accepting_submissions: AtomicBool,
     /// Wakeup notification triggered when a new job is enqueued so the scheduler claims immediately.
@@ -56,6 +63,9 @@ impl AppState {
             worker,
             scratch,
             worker_ready: AtomicBool::new(false),
+            worker_busy: AtomicBool::new(false),
+            ever_ready: AtomicBool::new(false),
+            unready_since: Mutex::new(None),
             accepting_submissions: AtomicBool::new(true),
             work_notify: Notify::new(),
             last_worker_health: RwLock::new(None),
@@ -68,6 +78,36 @@ impl AppState {
 
     pub fn is_worker_ready(&self) -> bool {
         self.worker_ready.load(Ordering::Acquire)
+    }
+
+    pub fn is_worker_busy(&self) -> bool {
+        self.worker_busy.load(Ordering::Acquire)
+    }
+
+    pub fn has_ever_been_ready(&self) -> bool {
+        self.ever_ready.load(Ordering::Acquire)
+    }
+
+    pub fn set_worker_ready(&self, ready: bool) {
+        self.worker_ready.store(ready, Ordering::Release);
+        if ready {
+            self.ever_ready.store(true, Ordering::Release);
+            if let Ok(mut guard) = self.unready_since.lock() {
+                *guard = None;
+            }
+        } else if self.ever_ready.load(Ordering::Acquire)
+            && let Ok(mut guard) = self.unready_since.lock()
+            && guard.is_none()
+        {
+            *guard = Some(Instant::now());
+        }
+    }
+
+    pub fn unready_elapsed_secs(&self) -> Option<u64> {
+        self.unready_since
+            .lock()
+            .ok()
+            .and_then(|g| g.map(|t| t.elapsed().as_secs()))
     }
 
     pub fn is_accepting(&self) -> bool {

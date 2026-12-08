@@ -64,6 +64,15 @@ def export_docling_pictures(
             b = getattr(p0, "bbox", None)
             if b is not None:
                 try:
+                    # Convert Docling bottom-left PDF coordinates to v1 top-left origin when page height is known.
+                    page_height: float | None = None
+                    pages = getattr(doc, "pages", None)
+                    if isinstance(pages, dict) and raw_page_no in pages:
+                        page_size = getattr(pages[raw_page_no], "size", None)
+                        if page_size is not None and getattr(page_size, "height", None):
+                            page_height = float(page_size.height)
+                    if page_height is not None and hasattr(b, "to_top_left_origin"):
+                        b = b.to_top_left_origin(page_height)
                     bbox = [float(b.l), float(b.t), float(b.r), float(b.b)]
                 except Exception:
                     bbox = None

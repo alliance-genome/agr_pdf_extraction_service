@@ -13,15 +13,20 @@ if mountpoint -q "${MOUNT_POINT}"; then
 fi
 
 NVME_DEV=""
+EXISTING_NVME_MOUNT=""
 for model_file in /sys/block/nvme*/device/model; do
   [[ -r "${model_file}" ]] || continue
   model="$(tr -d '\0' < "${model_file}" | xargs)"
   if [[ "${model}" == *"Amazon EC2 NVMe Instance Storage"* ]]; then
     dev_name="$(basename "$(dirname "$(dirname "${model_file}")")")"
     candidate="/dev/${dev_name}"
-    if [[ -b "${candidate}" ]] && ! lsblk -no MOUNTPOINT "${candidate}" | grep -q '[^[:space:]]'; then
+    [[ -b "${candidate}" ]] || continue
+    existing_mp="$(lsblk -no MOUNTPOINT "${candidate}" | awk 'NF {print; exit}')"
+    if [[ -z "${existing_mp}" ]]; then
       NVME_DEV="${candidate}"
       break
+    elif [[ "${existing_mp}" != "/" && "${existing_mp}" != "${MOUNT_POINT}" && -z "${EXISTING_NVME_MOUNT}" ]]; then
+      EXISTING_NVME_MOUNT="${existing_mp}"
     fi
   fi
 done
@@ -32,8 +37,13 @@ if [[ -n "${NVME_DEV}" ]]; then
   fi
   mount -o noatime,nodiratime "${NVME_DEV}" "${MOUNT_POINT}"
   echo "Mounted ephemeral NVMe ${NVME_DEV} at ${MOUNT_POINT}"
+elif [[ -n "${EXISTING_NVME_MOUNT}" ]]; then
+  # DLAMI pre-mounts NVMe at /opt/dlami/nvme on some boots; bind-mount a dedicated scratch subdir!
+  mkdir -p "${EXISTING_NVME_MOUNT}/pdfx-scratch"
+  mount --bind "${EXISTING_NVME_MOUNT}/pdfx-scratch" "${MOUNT_POINT}"
+  echo "Bind-mounted existing NVMe scratch ${EXISTING_NVME_MOUNT}/pdfx-scratch at ${MOUNT_POINT}"
 else
-  echo "No unmounted EC2 NVMe instance store found; using root volume directory ${MOUNT_POINT}"
+  echo "No EC2 NVMe instance store found; using root volume directory ${MOUNT_POINT}"
 fi
 
 chown pdfx-api:pdfx "${MOUNT_POINT}"

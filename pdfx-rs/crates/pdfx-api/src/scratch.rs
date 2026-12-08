@@ -111,8 +111,8 @@ impl ScratchManager {
         self.root.join(format!("upload-{process_id}.pdf"))
     }
 
-    /// Reap orphaned `upload-*.pdf` files older than `max_age` (e.g., uploaded to this host
-    /// during 2-host Instance Refresh and claimed by the peer host).
+    /// Reap orphaned `upload-*.pdf` files and abandoned `job-*` directories older than `max_age`
+    /// (e.g., uploaded to this host during 2-host Instance Refresh or left behind after a crash).
     pub fn reap_stale_uploads(&self, max_age: std::time::Duration) -> usize {
         let mut removed = 0usize;
         let Ok(entries) = std::fs::read_dir(&self.root) else {
@@ -124,7 +124,9 @@ impl ScratchManager {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if !(name_str.starts_with("upload-") && name_str.ends_with(".pdf")) {
+            let is_upload_file = name_str.starts_with("upload-") && name_str.ends_with(".pdf");
+            let is_job_dir = name_str.starts_with("job-");
+            if !is_upload_file && !is_job_dir {
                 continue;
             }
             let Ok(meta) = entry.metadata() else {
@@ -135,9 +137,17 @@ impl ScratchManager {
             };
             if let Ok(age) = now.duration_since(modified)
                 && age >= max_age
-                && std::fs::remove_file(entry.path()).is_ok()
             {
-                removed += 1;
+                let ok = if is_job_dir && meta.is_dir() {
+                    std::fs::remove_dir_all(entry.path()).is_ok()
+                } else if is_upload_file && meta.is_file() {
+                    std::fs::remove_file(entry.path()).is_ok()
+                } else {
+                    false
+                };
+                if ok {
+                    removed += 1;
+                }
             }
         }
         removed
