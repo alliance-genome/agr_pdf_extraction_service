@@ -16,7 +16,7 @@ import re
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
 from pathlib import Path
@@ -2690,6 +2690,30 @@ class _SharedCharacterAlignment:
     target_positions: tuple[int, ...]
     source_to_target: tuple[int | None, ...]
     alignment_digest: str
+    _source_tokens: tuple[_ProjectionToken, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    _target_tokens: tuple[_ProjectionToken, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    def _get_source_tokens(self) -> tuple[_ProjectionToken, ...]:
+        tokens = self._source_tokens
+        if tokens is None:
+            tokens = _projection_tokens(self.source)
+            object.__setattr__(self, "_source_tokens", tokens)
+        return tokens
+
+    def _get_target_tokens(self) -> tuple[_ProjectionToken, ...]:
+        tokens = self._target_tokens
+        if tokens is None:
+            tokens = (
+                self._get_source_tokens()
+                if self.target == self.source
+                else _projection_tokens(self.target)
+            )
+            object.__setattr__(self, "_target_tokens", tokens)
+        return tokens
 
     def interval(
         self,
@@ -2720,7 +2744,7 @@ class _SharedCharacterAlignment:
         target_start = self.target_positions[mapped_indexes[0]]
         target_end = self.target_positions[mapped_indexes[-1]] + 1
         if expand_complete_tokens:
-            source_tokens = _projection_tokens(self.source)
+            source_tokens = self._get_source_tokens()
             overlapping_source_tokens = [
                 token
                 for token in source_tokens
@@ -2734,7 +2758,7 @@ class _SharedCharacterAlignment:
             ):
                 overlapping_target_tokens = [
                     token
-                    for token in _projection_tokens(self.target)
+                    for token in self._get_target_tokens()
                     if token.visible_start < target_end
                     and target_start < token.visible_end
                 ]
@@ -2768,13 +2792,13 @@ class _ProjectionClaim:
     source_unit_digest: str | None = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class _ProjectionDonor:
     """One occurrence in the source-order anchor spine with overlaid claims."""
 
     occurrence: SkeletonOccurrence
     native_visible_text: str
-    claims: list[_ProjectionClaim]
+    claims: tuple[_ProjectionClaim, ...]
     order_key: tuple[int, int, str]
     native_text_only: bool = False
 
@@ -2856,24 +2880,35 @@ def _shared_character_alignment(
     target: str,
 ) -> _SharedCharacterAlignment | None:
     source_chars, source_positions = _alignment_characters(source)
-    target_chars, target_positions = _alignment_characters(target)
-    if not source_chars or not target_chars:
+    if not source_chars:
         return None
-    opcodes = SequenceMatcher(
-        None, source_chars, target_chars, autojunk=False
-    ).get_opcodes()
-    character_map: list[int | None] = [None] * len(source_chars)
-    for tag, left_start, left_end, right_start, _right_end in opcodes:
-        if tag != "equal":
-            continue
-        for offset in range(left_end - left_start):
-            character_map[left_start + offset] = right_start + offset
+    if source == target:
+        target_chars, target_positions = source_chars, source_positions
+    else:
+        target_chars, target_positions = _alignment_characters(target)
+        if not target_chars:
+            return None
+    if source_chars == target_chars:
+        count = len(source_chars)
+        opcodes = [("equal", 0, count, 0, count)]
+        character_map: tuple[int | None, ...] = tuple(range(count))
+    else:
+        opcodes = SequenceMatcher(
+            None, source_chars, target_chars, autojunk=False
+        ).get_opcodes()
+        mapped: list[int | None] = [None] * len(source_chars)
+        for tag, left_start, left_end, right_start, _right_end in opcodes:
+            if tag != "equal":
+                continue
+            for offset in range(left_end - left_start):
+                mapped[left_start + offset] = right_start + offset
+        character_map = tuple(mapped)
     return _SharedCharacterAlignment(
         source=source,
         target=target,
         source_positions=source_positions,
         target_positions=target_positions,
-        source_to_target=tuple(character_map),
+        source_to_target=character_map,
         alignment_digest=hashlib.sha256(
             json.dumps(opcodes, separators=(",", ":")).encode("utf-8")
         ).hexdigest(),
@@ -2977,8 +3012,16 @@ def _projection_donor_spine(
     """
 
     donors: list[_ProjectionDonor] = []
+    donor_claims: dict[int, list[_ProjectionClaim]] = {}
     by_unit: dict[str, _ProjectionDonor] = {}
     unplaced: list[tuple[_ProjectionClaim, str]] = []
+    last_alignment_key: tuple[str, str] | None = None
+    last_alignment: _SharedCharacterAlignment | None = None
+
+    def register_donor(donor: _ProjectionDonor) -> _ProjectionDonor:
+        donors.append(donor)
+        donor_claims[id(donor)] = []
+        return donor
 
     def add_claim(
         donor: _ProjectionDonor | None,
@@ -2994,13 +3037,19 @@ def _projection_donor_spine(
         style_line_digest: str | None = None,
         source_unit_digest: str | None = None,
     ) -> None:
+        nonlocal last_alignment_key, last_alignment
         mapping = None
         if donor is not None and native_visible_text:
-            mapping = _aggressive_character_interval(
-                native_visible_text,
-                span.visible_start,
-                span.visible_end,
-                donor.native_visible_text,
+            cache_key = (native_visible_text, donor.native_visible_text)
+            if cache_key != last_alignment_key:
+                last_alignment_key = cache_key
+                last_alignment = _shared_character_alignment(
+                    native_visible_text, donor.native_visible_text
+                )
+            mapping = (
+                None
+                if last_alignment is None
+                else last_alignment.interval(span.visible_start, span.visible_end)
             )
         donor_start = None if mapping is None else mapping.target_visible_start
         donor_end = None if mapping is None else mapping.target_visible_end
@@ -3049,7 +3098,7 @@ def _projection_donor_spine(
                 )
             )
         else:
-            donor.claims.append(claim)
+            donor_claims[id(donor)].append(claim)
 
     native_style_unit_ids = {
         style.source_unit_id
@@ -3075,20 +3124,21 @@ def _projection_donor_spine(
             native_text_only = True
         if not visible or not _projection_tokens(visible):
             continue
-        donor = _ProjectionDonor(
-            occurrence,
-            visible,
-            [],
-            (
-                occurrence.native_order
-                if occurrence.native_order is not None
-                else source_ordinal,
-                1,
-                occurrence.occurrence_id,
-            ),
-            native_text_only=native_text_only,
+        donor = register_donor(
+            _ProjectionDonor(
+                occurrence,
+                visible,
+                (),
+                (
+                    occurrence.native_order
+                    if occurrence.native_order is not None
+                    else source_ordinal,
+                    1,
+                    occurrence.occurrence_id,
+                ),
+                native_text_only=native_text_only,
+            )
         )
-        donors.append(donor)
         by_unit[occurrence.unit_id] = donor
 
     for occurrence in skeleton.occurrences:
@@ -3119,15 +3169,15 @@ def _projection_donor_spine(
         donor = (
             None
             if not visible or not _projection_tokens(visible)
-            else _ProjectionDonor(
-                occurrence,
-                visible,
-                [],
-                (hint.native_order, 0, occurrence.occurrence_id),
+            else register_donor(
+                _ProjectionDonor(
+                    occurrence,
+                    visible,
+                    (),
+                    (hint.native_order, 0, occurrence.occurrence_id),
+                )
             )
         )
-        if donor is not None:
-            donors.append(donor)
         for span in hint.native_emphasis_spans:
             add_claim(
                 donor,
@@ -3174,15 +3224,15 @@ def _projection_donor_spine(
         donor = (
             None
             if not visible or not _projection_tokens(visible)
-            else _ProjectionDonor(
-                occurrence,
-                visible,
-                [],
-                (hint.native_order, 2, occurrence.occurrence_id),
+            else register_donor(
+                _ProjectionDonor(
+                    occurrence,
+                    visible,
+                    (),
+                    (hint.native_order, 2, occurrence.occurrence_id),
+                )
             )
         )
-        if donor is not None:
-            donors.append(donor)
         style_line_digest = (
             None
             if not visible
@@ -3211,7 +3261,7 @@ def _projection_donor_spine(
             continue
         protected_intervals = {
             (claim.donor_visible_start, claim.donor_visible_end)
-            for claim in donor.claims
+            for claim in donor_claims[id(donor)]
             if claim.protected
         }
         for occurrence_id, (start, end) in zip(
@@ -3231,17 +3281,29 @@ def _projection_donor_spine(
             )
 
     donors.sort(key=lambda donor: donor.order_key)
-    for donor in donors:
-        donor.claims.sort(
-            key=lambda claim: (
-                -1 if claim.donor_visible_start is None else claim.donor_visible_start,
-                -1 if claim.donor_visible_end is None else claim.donor_visible_end,
-                not claim.protected,
-                claim.original_occurrence_id,
-                claim.span.occurrence_id,
-            )
+    frozen_donors = [
+        replace(
+            donor,
+            claims=tuple(
+                sorted(
+                    donor_claims[id(donor)],
+                    key=lambda claim: (
+                        -1
+                        if claim.donor_visible_start is None
+                        else claim.donor_visible_start,
+                        -1
+                        if claim.donor_visible_end is None
+                        else claim.donor_visible_end,
+                        not claim.protected,
+                        claim.original_occurrence_id,
+                        claim.span.occurrence_id,
+                    ),
+                )
+            ),
         )
-    return donors, unplaced
+        for donor in donors
+    ]
+    return frozen_donors, unplaced
 
 
 def _projection_claim_inventory(
@@ -3527,29 +3589,34 @@ def _projection_unit_pairs(
         donor_key = donor_units[donor_index].comparison_key
         if len(donor_key) > _MAX_COMPARISON_UNIT_CHARS:
             continue
-        mappable = []
-        for target, target_unit in zip(targets, target_units):
-            if len(target_unit.comparison_key) > _MAX_COMPARISON_UNIT_CHARS:
-                continue
+        scored_targets = [
+            (ratio(donor_key, target_unit.comparison_key), target)
+            for target, target_unit in zip(targets, target_units)
+            if len(target_unit.comparison_key) <= _MAX_COMPARISON_UNIT_CHARS
+        ]
+        scored_targets.sort(key=lambda item: (-item[0], item[1].ordinal))
+        mappable: list[tuple[_ProjectionTarget, float]] = []
+        best_similarity: float | None = None
+        for similarity, target in scored_targets:
+            if (
+                best_similarity is not None
+                and similarity < best_similarity - _ALIGNMENT_AMBIGUITY_DELTA
+            ):
+                break
             if not target_maps_claim(
                 donor,
                 target,
                 protected_only=True,
             ):
                 continue
-            mappable.append((target, ratio(donor_key, target_unit.comparison_key)))
+            if best_similarity is None:
+                best_similarity = similarity
+            mappable.append((target, similarity))
         if not mappable:
             continue
-        best_target, best_similarity = min(
-            mappable,
-            key=lambda item: (-item[1], item[0].ordinal),
-        )
+        best_target, best_similarity = mappable[0]
         candidates = tuple(
-            (target, similarity)
-            for target, similarity in sorted(
-                mappable, key=lambda item: item[0].ordinal
-            )
-            if similarity >= best_similarity - _ALIGNMENT_AMBIGUITY_DELTA
+            sorted(mappable, key=lambda item: item[0].ordinal)
         )
         pairs[donor_index] = _ProjectionUnitPair(
             target=best_target,
@@ -3625,7 +3692,7 @@ def _split_incompatible_projection_donors(
             _ProjectionDonor(
                 occurrence=donor.occurrence,
                 native_visible_text=donor.native_visible_text,
-                claims=claims,
+                claims=tuple(claims),
                 order_key=donor.order_key,
                 native_text_only=donor.native_text_only,
             )
@@ -3756,6 +3823,8 @@ def _split_incompatible_projection_donors(
 class _TargetSerializationMap:
     target: _ProjectionTarget
     raw_content: str
+    visible_tokens: tuple[_ProjectionToken, ...]
+    raw_tokens: tuple[_ProjectionToken, ...]
     token_map: tuple[int | None, ...]
     character_alignment: _SharedCharacterAlignment | None
     digest: str
@@ -3763,8 +3832,8 @@ class _TargetSerializationMap:
     def output_interval(
         self, visible_start: int, visible_end: int
     ) -> tuple[int, int] | None:
-        visible_tokens = _projection_tokens(self.target.visible)
-        raw_tokens = _projection_tokens(self.raw_content)
+        visible_tokens = self.visible_tokens
+        raw_tokens = self.raw_tokens
         visible_indexes = [
             index
             for index, token in enumerate(visible_tokens)
@@ -3817,19 +3886,37 @@ def _target_serialization_map(
     ]
     raw_content = raw_content_bytes.decode("utf-8", errors="strict")
     visible_tokens = _projection_tokens(target.visible)
-    raw_tokens = _projection_tokens(raw_content)
-    token_opcodes = SequenceMatcher(
-        None,
-        tuple(token.key for token in visible_tokens),
-        tuple(token.key for token in raw_tokens),
-        autojunk=False,
-    ).get_opcodes()
-    token_map: list[int | None] = [None] * len(visible_tokens)
-    for tag, left_start, left_end, right_start, _right_end in token_opcodes:
-        if tag != "equal":
-            continue
-        for offset in range(left_end - left_start):
-            token_map[left_start + offset] = right_start + offset
+    raw_tokens = (
+        visible_tokens
+        if raw_content == target.visible
+        else _projection_tokens(raw_content)
+    )
+    visible_keys = tuple(token.key for token in visible_tokens)
+    raw_keys = (
+        visible_keys
+        if raw_tokens is visible_tokens
+        else tuple(token.key for token in raw_tokens)
+    )
+    if visible_keys == raw_keys:
+        token_count = len(visible_keys)
+        token_opcodes = (
+            [("equal", 0, token_count, 0, token_count)] if token_count else []
+        )
+        token_map: tuple[int | None, ...] = tuple(range(token_count))
+    else:
+        token_opcodes = SequenceMatcher(
+            None,
+            visible_keys,
+            raw_keys,
+            autojunk=False,
+        ).get_opcodes()
+        mapped_tokens: list[int | None] = [None] * len(visible_tokens)
+        for tag, left_start, left_end, right_start, _right_end in token_opcodes:
+            if tag != "equal":
+                continue
+            for offset in range(left_end - left_start):
+                mapped_tokens[left_start + offset] = right_start + offset
+        token_map = tuple(mapped_tokens)
     character_alignment = _shared_character_alignment(
         target.visible, raw_content
     )
@@ -3853,7 +3940,9 @@ def _target_serialization_map(
     return _TargetSerializationMap(
         target=target,
         raw_content=raw_content,
-        token_map=tuple(token_map),
+        visible_tokens=visible_tokens,
+        raw_tokens=raw_tokens,
+        token_map=token_map,
         character_alignment=character_alignment,
         digest=digest,
     )
@@ -3950,10 +4039,12 @@ def _compile_positive_style_overlay(
     *,
     style_selection_resolver: Callable[..., object] | None = None,
     recorded_style_selections: Mapping[str, Mapping] | None = None,
+    inventory: _ProjectionClaimInventory | None = None,
 ) -> tuple[str, list[dict], list[dict]]:
     """Map all positive claims to frozen final units and emit one style overlay."""
 
-    inventory = _projection_claim_inventory(skeletons, artifacts)
+    if inventory is None:
+        inventory = _projection_claim_inventory(skeletons, artifacts)
     targets = _final_projection_targets(text)
     events: list[dict] = []
     mapped_by_target: dict[str, list[dict]] = {}
@@ -4919,6 +5010,7 @@ def project_native_emphasis(
     *,
     style_selection_resolver: Callable[..., object] | None = None,
     recorded_style_selections: Mapping[str, Mapping] | None = None,
+    inventory: _ProjectionClaimInventory | None = None,
 ) -> tuple[str, list[dict], list[dict]]:
     """Apply one unified post-merge positive style overlay."""
 
@@ -4929,6 +5021,7 @@ def project_native_emphasis(
         artifacts,
         style_selection_resolver=style_selection_resolver,
         recorded_style_selections=recorded_style_selections,
+        inventory=inventory,
     )
 
 
@@ -4938,6 +5031,7 @@ def reconcile_native_emphasis_fallback(
     artifacts: Mapping[SourceName, SourceArtifact],
     *,
     reason: str,
+    inventory: _ProjectionClaimInventory | None = None,
 ) -> list[dict]:
     """Close every style claim when a late fallback replaces the styled output.
 
@@ -4948,7 +5042,8 @@ def reconcile_native_emphasis_fallback(
     the fallback.
     """
 
-    inventory = _projection_claim_inventory(skeletons, artifacts)
+    if inventory is None:
+        inventory = _projection_claim_inventory(skeletons, artifacts)
     output_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     events = []
     for source in sorted(inventory.donors):

@@ -1135,7 +1135,17 @@ def _raw_alignment_runs(
 def _content_runs_for_scope(
     unit: StructuralUnitSpan,
     artifact: SourceArtifact,
+    *,
+    cache: dict[tuple[str, int, int, str], tuple[_RawAlignmentRun, ...]]
+    | None = None,
 ) -> tuple[_RawAlignmentRun, ...]:
+    cache_key = (
+        (artifact.digest, unit.byte_start, unit.byte_end, unit.unit_type)
+        if cache is not None
+        else None
+    )
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
     runs = list(_raw_alignment_runs(artifact, unit.byte_start, unit.byte_end))
     if unit.unit_type == "list" and runs:
         index = 0
@@ -1146,7 +1156,10 @@ def _content_runs_for_scope(
         elif runs[index].key in {"-", "+", "*"}:
             index += 1
         runs = runs[index:]
-    return tuple(runs)
+    result = tuple(runs)
+    if cache is not None and cache_key is not None:
+        cache[cache_key] = result
+    return result
 
 
 def _boundary_match_size(
@@ -1239,14 +1252,22 @@ def _clip_adjacent_scope_overlap(
     baseline_units: tuple[StructuralUnitSpan, ...],
     baseline_artifact: SourceArtifact,
     baseline_index: int,
+    scope_runs_cache: dict[
+        tuple[str, int, int, str], tuple[_RawAlignmentRun, ...]
+    ]
+    | None = None,
 ) -> StructuralUnitSpan:
     """Clip only exact candidate-boundary overlap with an adjacent baseline unit."""
 
     clipped = unit
-    candidate_runs = _content_runs_for_scope(clipped, artifact)
+    candidate_runs = _content_runs_for_scope(
+        clipped, artifact, cache=scope_runs_cache
+    )
     if baseline_index > 0 and candidate_runs:
         previous_runs = _content_runs_for_scope(
-            baseline_units[baseline_index - 1], baseline_artifact
+            baseline_units[baseline_index - 1],
+            baseline_artifact,
+            cache=scope_runs_cache,
         )
         overlap = _boundary_match_size(previous_runs, candidate_runs)
         if overlap:
@@ -1260,10 +1281,14 @@ def _clip_adjacent_scope_overlap(
                     "adjacent prefix clip is not boundary-safe"
                 )
             clipped = replace(clipped, byte_start=new_start)
-            candidate_runs = _content_runs_for_scope(clipped, artifact)
+            candidate_runs = _content_runs_for_scope(
+                clipped, artifact, cache=scope_runs_cache
+            )
     if baseline_index + 1 < len(baseline_units) and candidate_runs:
         next_runs = _content_runs_for_scope(
-            baseline_units[baseline_index + 1], baseline_artifact
+            baseline_units[baseline_index + 1],
+            baseline_artifact,
+            cache=scope_runs_cache,
         )
         overlap = _boundary_match_size(candidate_runs, next_runs)
         if overlap:
@@ -1293,12 +1318,20 @@ def _has_nonlocal_scope_spill(
     baseline_artifact: SourceArtifact,
     baseline_index: int,
     skeleton_slot_keys: Mapping[tuple[SourceName, str], str] | None = None,
+    scope_runs_cache: dict[
+        tuple[str, int, int, str], tuple[_RawAlignmentRun, ...]
+    ]
+    | None = None,
 ) -> bool:
     skeleton_slot_keys = skeleton_slot_keys or {}
-    candidate_runs = _content_runs_for_scope(unit, artifact)
+    candidate_runs = _content_runs_for_scope(
+        unit, artifact, cache=scope_runs_cache
+    )
     candidate_keys = tuple(run.key for run in candidate_runs)
     current_runs = _content_runs_for_scope(
-        baseline_units[baseline_index], baseline_artifact
+        baseline_units[baseline_index],
+        baseline_artifact,
+        cache=scope_runs_cache,
     )
     current_keys = tuple(run.key for run in current_runs)
     matcher = SequenceMatcher(None, current_keys, candidate_keys, autojunk=False)
@@ -1335,7 +1368,9 @@ def _has_nonlocal_scope_spill(
             and current_slot != neighbor_slot
         ):
             continue
-        neighbor_runs = _content_runs_for_scope(neighbor_unit, baseline_artifact)
+        neighbor_runs = _content_runs_for_scope(
+            neighbor_unit, baseline_artifact, cache=scope_runs_cache
+        )
         neighbor_keys = tuple(run.key for run in neighbor_runs)
         token_work += len(neighbor_keys)
         if token_work > _SCOPE_NEIGHBORHOOD_TOKEN_LIMIT:
@@ -2211,23 +2246,32 @@ def _align_to_baseline(
             }
         )
 
+    all_alternatives_in_window = (
+        alternative_count <= _ALIGNMENT_POSITIONAL_WINDOW + 1
+    )
     exact_alternative_indices: dict[object, list[int]] = {}
     alternative_token_indices: dict[str, list[int]] = {}
     baseline_token_frequency: Counter[str] = Counter()
-    for index, unit in enumerate(baseline_units):
-        if eligible_baseline[index]:
-            baseline_token_frequency.update(_anchor_tokens(unit))
-    for index, unit in enumerate(alternative_units):
-        if not eligible_alternative[index]:
-            continue
-        exact_key = (
-            (unit.unit_type, unit.comparison_key)
-            if require_matching_unit_types
-            else unit.comparison_key
-        )
-        exact_alternative_indices.setdefault(exact_key, []).append(index)
-        for token in _anchor_tokens(unit):
-            alternative_token_indices.setdefault(token, []).append(index)
+    baseline_anchor_tokens: list[set[str] | None] = []
+    if not all_alternatives_in_window:
+        for index, unit in enumerate(baseline_units):
+            if eligible_baseline[index]:
+                tokens = _anchor_tokens(unit)
+                baseline_anchor_tokens.append(tokens)
+                baseline_token_frequency.update(tokens)
+            else:
+                baseline_anchor_tokens.append(None)
+        for index, unit in enumerate(alternative_units):
+            if not eligible_alternative[index]:
+                continue
+            exact_key = (
+                (unit.unit_type, unit.comparison_key)
+                if require_matching_unit_types
+                else unit.comparison_key
+            )
+            exact_alternative_indices.setdefault(exact_key, []).append(index)
+            for token in _anchor_tokens(unit):
+                alternative_token_indices.setdefault(token, []).append(index)
 
     # Each edge is (baseline index, alternative index, similarity).
     edges: list[tuple[int, int, float]] = []
@@ -2236,52 +2280,61 @@ def _align_to_baseline(
     for baseline_index, baseline_unit in enumerate(baseline_units):
         if not eligible_baseline[baseline_index]:
             continue
-        if baseline_count == 1:
-            positional_center = 0
+        if all_alternatives_in_window:
+            candidate_order: range | list[int] = range(alternative_count)
         else:
-            positional_center = round(
-                baseline_index * (alternative_count - 1) / (baseline_count - 1)
+            if baseline_count == 1:
+                positional_center = 0
+            else:
+                positional_center = round(
+                    baseline_index
+                    * (alternative_count - 1)
+                    / (baseline_count - 1)
+                )
+            positional_start = max(
+                0, positional_center - _ALIGNMENT_POSITIONAL_WINDOW
             )
-        positional_start = max(0, positional_center - _ALIGNMENT_POSITIONAL_WINDOW)
-        positional_end = min(
-            alternative_count,
-            positional_center + _ALIGNMENT_POSITIONAL_WINDOW + 1,
-        )
-        candidate_indices = set(range(positional_start, positional_end))
+            positional_end = min(
+                alternative_count,
+                positional_center + _ALIGNMENT_POSITIONAL_WINDOW + 1,
+            )
+            candidate_indices = set(range(positional_start, positional_end))
 
-        exact_key = (
-            (baseline_unit.unit_type, baseline_unit.comparison_key)
-            if require_matching_unit_types
-            else baseline_unit.comparison_key
-        )
-        exact_indices = exact_alternative_indices.get(exact_key, [])
-        if len(exact_indices) <= _ALIGNMENT_RARE_ANCHOR_MAX_OCCURRENCES:
-            candidate_indices.update(exact_indices)
+            exact_key = (
+                (baseline_unit.unit_type, baseline_unit.comparison_key)
+                if require_matching_unit_types
+                else baseline_unit.comparison_key
+            )
+            exact_indices = exact_alternative_indices.get(exact_key, [])
+            if len(exact_indices) <= _ALIGNMENT_RARE_ANCHOR_MAX_OCCURRENCES:
+                candidate_indices.update(exact_indices)
 
-        anchor_votes: Counter[int] = Counter()
-        for token in _anchor_tokens(baseline_unit):
-            alternative_indices = alternative_token_indices.get(token, [])
-            if (
-                baseline_token_frequency[token]
-                <= _ALIGNMENT_RARE_ANCHOR_MAX_OCCURRENCES
-                and len(alternative_indices)
-                <= _ALIGNMENT_RARE_ANCHOR_MAX_OCCURRENCES
-            ):
-                anchor_votes.update(alternative_indices)
-        candidate_indices.update(
-            index
-            for index, _vote_count in sorted(
-                anchor_votes.items(),
-                key=lambda item: (
-                    -item[1],
-                    abs(item[0] - positional_center),
-                    item[0],
-                ),
-            )[:_ALIGNMENT_MAX_ANCHOR_CANDIDATES]
-        )
+            anchor_votes: Counter[int] = Counter()
+            for token in baseline_anchor_tokens[baseline_index] or ():
+                alternative_indices = alternative_token_indices.get(token, [])
+                if (
+                    baseline_token_frequency[token]
+                    <= _ALIGNMENT_RARE_ANCHOR_MAX_OCCURRENCES
+                    and len(alternative_indices)
+                    <= _ALIGNMENT_RARE_ANCHOR_MAX_OCCURRENCES
+                ):
+                    anchor_votes.update(alternative_indices)
+            candidate_indices.update(
+                index
+                for index, _vote_count in sorted(
+                    anchor_votes.items(),
+                    key=lambda item: (
+                        -item[1],
+                        abs(item[0] - positional_center),
+                        item[0],
+                    ),
+                )[:_ALIGNMENT_MAX_ANCHOR_CANDIDATES]
+            )
+            candidate_order = sorted(candidate_indices)
 
         threshold = _minimum_alignment_similarity(baseline_unit.unit_type)
-        for alternative_index in sorted(candidate_indices):
+        score_cutoff = max(0.0, threshold - 1e-6)
+        for alternative_index in candidate_order:
             alternative_unit = alternative_units[alternative_index]
             if (
                 not eligible_alternative[alternative_index]
@@ -2306,6 +2359,7 @@ def _align_to_baseline(
             similarity = ratio(
                 baseline_unit.comparison_key,
                 alternative_unit.comparison_key,
+                score_cutoff=score_cutoff,
             )
             if similarity < threshold:
                 continue
@@ -2784,6 +2838,9 @@ def build_candidate_merge_plan(
         ):
             construction_counts["composite_alignment_region_nm"] += 1
 
+    scope_runs_cache: dict[
+        tuple[str, int, int, str], tuple[_RawAlignmentRun, ...]
+    ] = {}
     for baseline_index, baseline_unit in enumerate(baseline_alignment_units):
         if any(
             start <= baseline_unit.byte_start
@@ -2835,6 +2892,7 @@ def build_candidate_merge_plan(
                     baseline_units=baseline_alignment_units,
                     baseline_artifact=baseline.artifact,
                     baseline_index=baseline_index,
+                    scope_runs_cache=scope_runs_cache,
                 )
                 if _has_nonlocal_scope_spill(
                     unit=alternative_unit,
@@ -2843,6 +2901,7 @@ def build_candidate_merge_plan(
                     baseline_artifact=baseline.artifact,
                     baseline_index=baseline_index,
                     skeleton_slot_keys=skeleton_slot_keys,
+                    scope_runs_cache=scope_runs_cache,
                 ):
                     construction_counts["peer_nonlocal_scope_spill"] += 1
                     continue

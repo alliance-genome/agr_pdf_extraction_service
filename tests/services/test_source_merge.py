@@ -1005,3 +1005,21 @@ def test_source_merge_failsafe_propagates_operational_admission_failure():
         raise ProviderAdmissionError("local admission unavailable")
     with pytest.raises(ProviderAdmissionError):
         merge_with_baseline_failsafe(baseline, artifacts, selection_resolver=unavailable)
+
+
+@pytest.mark.parametrize("unit_count", [1, 49, 50])
+def test_align_to_baseline_matches_across_positional_window_boundary(unit_count):
+    text = _distinct_paragraphs(unit_count, "shared scientific evidence")
+    baseline = SourceArtifact.from_text("grobid", text)
+    alternative = SourceArtifact.from_text(
+        "docling",
+        text.replace("shared scientific evidence", "shared biological evidence"),
+    )
+    mapping = _align_to_baseline(
+        scan_structural_units(baseline),
+        scan_structural_units(alternative),
+    )
+    assert len(mapping) == unit_count
+    assert all(
+        match.alternative_index == index for index, match in mapping.items()
+    )
