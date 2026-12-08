@@ -638,12 +638,14 @@ def _record_llm_cost_alert(cost_usd, usage, log=None):
     return triggered
 
 
-def _review_images_with_text_context(images, llm, log=None):
-    """Apply optional text-only LLM review to image manifest entries."""
+def _review_images_with_text_context(images, llm, log=None, *, concurrency=None):
+    """Apply optional text-only LLM review to image manifest entries concurrently."""
     from app.pipeline_errors import StageControlError
-    reviewed_images = []
+    from app.services.bounded_concurrency import run_bounded_tasks
+
     log = log or logger
-    for image in images:
+
+    def review_one(image):
         reviewed = dict(image)
         try:
             response = llm.review_image_context(reviewed)
@@ -656,6 +658,7 @@ def _review_images_with_text_context(images, llm, log=None):
                 review_payload,
                 model=Config.IMAGE_TEXT_REVIEW_MODEL,
             )
+            return reviewed, None
         except StageControlError:
             raise
         except Exception as exc:
@@ -663,6 +666,17 @@ def _review_images_with_text_context(images, llm, log=None):
             reviewed["image_review_method"] = "llm_text"
             reviewed["image_review_model"] = Config.IMAGE_TEXT_REVIEW_MODEL
             reviewed["image_review_error"] = f"{type(exc).__name__}: {exc}"
+            return reviewed, exc
+
+    results = run_bounded_tasks(
+        list(images),
+        review_one,
+        concurrency=concurrency,
+        thread_name_prefix="pdfx-img-review",
+    )
+    reviewed_images = []
+    for reviewed, exc in results:
+        if exc is not None:
             log.warning(
                 "Image text review failed for %s: %s",
                 reviewed.get("filename"),

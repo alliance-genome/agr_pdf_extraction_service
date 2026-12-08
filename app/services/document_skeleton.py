@@ -25,6 +25,7 @@ from typing import Callable, Literal, Mapping
 from rapidfuzz.fuzz import ratio
 
 from app.services.abc_markdown_policy import abc_markdown_report
+from app.services.bounded_concurrency import run_bounded_tasks
 from app.services.deterministic_markup import (
     deterministic_audit_entry,
     interval_splits_deterministic_atom,
@@ -5125,6 +5126,8 @@ def _compile_positive_style_overlay(
     *,
     style_selection_resolver: Callable[..., object] | None = None,
     recorded_style_selections: Mapping[str, Mapping] | None = None,
+    style_selection_traces: list[dict] | None = None,
+    style_selection_concurrency: int | None = None,
     inventory: _ProjectionClaimInventory | None = None,
 ) -> tuple[str, list[dict], list[dict]]:
     """Map all positive claims to frozen final units and emit one style overlay."""
@@ -5136,7 +5139,9 @@ def _compile_positive_style_overlay(
     )
     events: list[dict] = []
     mapped_by_target: dict[str, list[dict]] = {}
-    recorded_style_selections = recorded_style_selections or {}
+    effective_recorded_selections: dict[str, Mapping] = dict(
+        recorded_style_selections or {}
+    )
     alignment_cache: dict[
         tuple[str, str], _SharedCharacterAlignment | None
     ] = {}
@@ -5185,25 +5190,55 @@ def _compile_positive_style_overlay(
         event.update(details)
         return event
 
-    for source in sorted(inventory.donors):
-        donors = []
-        for claim, reason in inventory.unplaced[source]:
-            events.append(claim_event(source, claim, outcome="eligible"))
-            events.append(claim_event(source, claim, outcome="declined", reason=reason))
-        for donor in inventory.donors[source]:
-            if donor.occurrence.native_unit_type == "page_header":
-                for claim in donor.claims:
-                    events.append(claim_event(source, claim, outcome="eligible"))
-                    events.append(
-                        claim_event(
-                            source,
-                            claim,
-                            outcome="declined",
-                            reason="native_page_furniture",
+    def ambiguous_candidates_for(
+        donor: _ProjectionDonor,
+        pair: _ProjectionUnitPair,
+    ) -> tuple[tuple[_ProjectionTarget, float], ...]:
+        return tuple(
+            sorted(
+                {
+                    candidate.occurrence.occurrence_id: (candidate, score)
+                    for candidate, score in pair.candidates
+                    if (
+                        (
+                            candidate_alignment := alignment_for(
+                                donor, candidate
+                            )
+                        )
+                        is not None
+                        and any(
+                            claim.donor_visible_start is not None
+                            and claim.donor_visible_end is not None
+                            and candidate_alignment.interval(
+                                claim.donor_visible_start,
+                                claim.donor_visible_end,
+                            )
+                            is not None
+                            for claim in donor.claims
                         )
                     )
-                continue
-            donors.append(donor)
+                }.values(),
+                key=lambda item: item[0].ordinal,
+            )
+        )
+
+    # Pass 1: pair/split donors per source once and collect pending ambiguous
+    # style-selection requests so model calls can execute concurrently with
+    # bounded overlap and feed back through recorded_style_selections in Pass 2.
+    paired_by_source: dict[
+        SourceName, tuple[list[_ProjectionDonor], dict[int, _ProjectionUnitPair]]
+    ] = {}
+    pending_style_requests: list[
+        tuple[str, str, list[str], bool, list[dict]]
+    ] = []
+    seen_selection_ids: set[str] = set()
+
+    for source in sorted(inventory.donors):
+        donors = [
+            donor
+            for donor in inventory.donors[source]
+            if donor.occurrence.native_unit_type != "page_header"
+        ]
         pairs = _projection_unit_pairs(
             donors,
             targets,
@@ -5232,6 +5267,208 @@ def _compile_positive_style_overlay(
                     for rerouted_index, pair in rerouted_pairs.items()
                 }
             )
+        paired_by_source[source] = (donors, pairs)
+        if style_selection_resolver is None:
+            continue
+        for donor_index, donor in enumerate(donors):
+            if not donor.claims:
+                continue
+            pair = pairs.get(donor_index)
+            if pair is None or not pair.ambiguous:
+                continue
+            candidates = ambiguous_candidates_for(donor, pair)
+            if not candidates or len(candidates) > MAX_BOUNDED_TARGET_CHOICES:
+                continue
+            none_id = _digest_parts(
+                "positive-style-no-unit-selection-v1",
+                source,
+                donor.occurrence.occurrence_id,
+                *(claim.claim_id for claim in donor.claims),
+            )
+            selection_id = _digest_parts(
+                "positive-style-unit-selection-v1",
+                source,
+                donor.occurrence.occurrence_id,
+                *(claim.claim_id for claim in donor.claims),
+                *(candidate.occurrence.occurrence_id for candidate, _score in candidates),
+            )
+            if (
+                selection_id in effective_recorded_selections
+                or selection_id in seen_selection_ids
+            ):
+                continue
+            seen_selection_ids.add(selection_id)
+            candidate_ids = [
+                candidate.occurrence.occurrence_id
+                for candidate, _score in candidates
+            ]
+            donor_start = min(
+                claim.donor_visible_start
+                for claim in donor.claims
+                if claim.donor_visible_start is not None
+            )
+            donor_end = max(
+                claim.donor_visible_end
+                for claim in donor.claims
+                if claim.donor_visible_end is not None
+            )
+            choices = [{
+                "candidate_id": none_id,
+                "candidate_type": "positive_style_no_matching_final_unit",
+                "display": (
+                    "Choose 0 when none of the final units is the same "
+                    "publication unit as this italic-bearing donor.\nDONOR:\n"
+                    + _bounded_style_selection_context(
+                        donor.native_visible_text, donor_start, donor_end
+                    )
+                ),
+            }]
+            for candidate, score in candidates:
+                alignment = alignment_for(donor, candidate)
+                mapped = (
+                    None
+                    if alignment is None
+                    else alignment.interval(donor_start, donor_end)
+                )
+                choices.append({
+                    "candidate_id": candidate.occurrence.occurrence_id,
+                    "candidate_type": "positive_style_final_unit",
+                    "similarity_milli": round(score * 1_000),
+                    "display": (
+                        "Choose this numbered final unit only if it is the "
+                        "same publication unit as the donor.\nDONOR:\n"
+                        + _bounded_style_selection_context(
+                            donor.native_visible_text, donor_start, donor_end
+                        )
+                        + "\nFINAL UNIT:\n"
+                        + _bounded_style_selection_context(
+                            candidate.visible,
+                            None if mapped is None else mapped.target_visible_start,
+                            None if mapped is None else mapped.target_visible_end,
+                        )
+                    ),
+                })
+            pending_style_requests.append(
+                (selection_id, none_id, candidate_ids, pair.model_only, choices)
+            )
+
+    if pending_style_requests and style_selection_resolver is not None:
+        expect_trace_tuple = style_selection_traces is not None
+
+        def resolve_style_request(
+            item: tuple[str, str, list[str], bool, list[dict]],
+        ) -> tuple[str, dict[str, object], dict | None]:
+            selection_id, none_id, candidate_ids, model_only, choices = item
+            receipt_details: dict[str, object] = {}
+            trace: dict | None = None
+            try:
+                raw_result = style_selection_resolver(
+                    reason=selection_id,
+                    baseline_id=none_id,
+                    choices=choices,
+                )
+                if expect_trace_tuple:
+                    if not isinstance(raw_result, tuple) or len(raw_result) != 2:
+                        raise ValueError("style selection trace tuple is invalid")
+                    selection_result, trace = raw_result
+                else:
+                    selection_result = raw_result
+                if isinstance(selection_result, Mapping):
+                    selected_id = selection_result.get("selected_candidate_id")
+                    required_receipt = {
+                        "style_selection_request_sha256": selection_result.get(
+                            "request_sha256"
+                        ),
+                        "style_selection_response_choice": selection_result.get(
+                            "response_choice"
+                        ),
+                        "style_selection_model": selection_result.get("model"),
+                        "style_selection_reasoning_effort": selection_result.get(
+                            "reasoning_effort"
+                        ),
+                    }
+                    if (
+                        not isinstance(selected_id, str)
+                        or not isinstance(
+                            required_receipt["style_selection_request_sha256"],
+                            str,
+                        )
+                        or type(
+                            required_receipt["style_selection_response_choice"]
+                        ) is not int
+                        or not isinstance(
+                            required_receipt["style_selection_model"], str
+                        )
+                        or not isinstance(
+                            required_receipt["style_selection_reasoning_effort"],
+                            str,
+                        )
+                    ):
+                        raise ValueError("style selection receipt is incomplete")
+                    receipt_details = required_receipt
+                else:
+                    selected_id = selection_result
+                decline_reason = (
+                    "model_selection_none"
+                    if selected_id == none_id
+                    else "final_unit_pair_ambiguous"
+                )
+            except StageControlError:
+                raise
+            except Exception as exc:
+                if expect_trace_tuple and trace is None:
+                    exc_trace = getattr(exc, "trace", None)
+                    if isinstance(exc_trace, dict):
+                        trace = exc_trace
+                selected_id = none_id
+                decline_reason = "model_selection_unavailable"
+            recorded_entry: dict[str, object] = {
+                "unit_pair_ambiguous": True,
+                "style_selection_below_deterministic_floor": model_only,
+                "style_selection_id": selection_id,
+                "style_selection_candidate_ids": candidate_ids,
+                "style_selection_candidate_count": len(candidate_ids),
+                "style_selection_none_id": none_id,
+                "style_selected_candidate_id": selected_id,
+                "style_selection_method": "sol_numbered_choice",
+                "model_selected_target": selected_id in candidate_ids,
+                **receipt_details,
+                "reason": decline_reason,
+            }
+            return selection_id, recorded_entry, trace
+
+        effective_style_concurrency = (
+            style_selection_concurrency if expect_trace_tuple else 1
+        )
+        resolved_style_results = run_bounded_tasks(
+            pending_style_requests,
+            resolve_style_request,
+            concurrency=effective_style_concurrency,
+            thread_name_prefix="pdfx-style-select",
+        )
+        for selection_id, recorded_entry, trace in resolved_style_results:
+            effective_recorded_selections[selection_id] = recorded_entry
+            if style_selection_traces is not None and trace is not None:
+                style_selection_traces.append(trace)
+
+    # Pass 2: emit events and projections in deterministic source/donor order.
+    for source in sorted(inventory.donors):
+        for claim, reason in inventory.unplaced[source]:
+            events.append(claim_event(source, claim, outcome="eligible"))
+            events.append(claim_event(source, claim, outcome="declined", reason=reason))
+        for donor in inventory.donors[source]:
+            if donor.occurrence.native_unit_type == "page_header":
+                for claim in donor.claims:
+                    events.append(claim_event(source, claim, outcome="eligible"))
+                    events.append(
+                        claim_event(
+                            source,
+                            claim,
+                            outcome="declined",
+                            reason="native_page_furniture",
+                        )
+                    )
+        donors, pairs = paired_by_source[source]
         accepted_ordinals: list[tuple[int, int, bool]] = []
         for donor_index, donor in enumerate(donors):
             if not donor.claims:
@@ -5257,31 +5494,7 @@ def _compile_positive_style_overlay(
                 "style_selection_below_deterministic_floor": pair.model_only,
             }
             if pair.ambiguous:
-                candidates = tuple(
-                    sorted(
-                        {candidate.occurrence.occurrence_id: (candidate, score)
-                         for candidate, score in pair.candidates
-                         if (
-                             (
-                                 candidate_alignment := alignment_for(
-                                     donor, candidate
-                                 )
-                             )
-                             is not None
-                             and any(
-                                 claim.donor_visible_start is not None
-                                 and claim.donor_visible_end is not None
-                                 and candidate_alignment.interval(
-                                     claim.donor_visible_start,
-                                     claim.donor_visible_end,
-                                 )
-                                 is not None
-                                 for claim in donor.claims
-                             )
-                         )}.values(),
-                        key=lambda item: item[0].ordinal,
-                    )
-                )
+                candidates = ambiguous_candidates_for(donor, pair)
                 if not candidates:
                     for claim in donor.claims:
                         events.append(claim_event(source, claim, outcome="eligible"))
@@ -5312,7 +5525,7 @@ def _compile_positive_style_overlay(
                     candidate.occurrence.occurrence_id
                     for candidate, _score in candidates
                 ]
-                recorded = recorded_style_selections.get(selection_id)
+                recorded = effective_recorded_selections.get(selection_id)
                 selected_id = None
                 decline_reason = "final_unit_pair_ambiguous"
                 if recorded is not None:
@@ -5324,124 +5537,6 @@ def _compile_positive_style_overlay(
                         key: value
                         for key, value in recorded.items()
                         if key != "reason"
-                    }
-                elif (
-                    style_selection_resolver is not None
-                    and len(candidates) <= MAX_BOUNDED_TARGET_CHOICES
-                ):
-                    donor_start = min(
-                        claim.donor_visible_start
-                        for claim in donor.claims
-                        if claim.donor_visible_start is not None
-                    )
-                    donor_end = max(
-                        claim.donor_visible_end
-                        for claim in donor.claims
-                        if claim.donor_visible_end is not None
-                    )
-                    choices = [{
-                        "candidate_id": none_id,
-                        "candidate_type": "positive_style_no_matching_final_unit",
-                        "display": (
-                            "Choose 0 when none of the final units is the same "
-                            "publication unit as this italic-bearing donor.\nDONOR:\n"
-                            + _bounded_style_selection_context(
-                                donor.native_visible_text, donor_start, donor_end
-                            )
-                        ),
-                    }]
-                    for candidate, score in candidates:
-                        alignment = alignment_for(donor, candidate)
-                        mapped = (
-                            None
-                            if alignment is None
-                            else alignment.interval(donor_start, donor_end)
-                        )
-                        choices.append({
-                            "candidate_id": candidate.occurrence.occurrence_id,
-                            "candidate_type": "positive_style_final_unit",
-                            "similarity_milli": round(score * 1_000),
-                            "display": (
-                                "Choose this numbered final unit only if it is the "
-                                "same publication unit as the donor.\nDONOR:\n"
-                                + _bounded_style_selection_context(
-                                    donor.native_visible_text, donor_start, donor_end
-                                )
-                                + "\nFINAL UNIT:\n"
-                                + _bounded_style_selection_context(
-                                    candidate.visible,
-                                    None if mapped is None else mapped.target_visible_start,
-                                    None if mapped is None else mapped.target_visible_end,
-                                )
-                            ),
-                        })
-                    receipt_details: dict[str, object] = {}
-                    try:
-                        selection_result = style_selection_resolver(
-                            reason=selection_id,
-                            baseline_id=none_id,
-                            choices=choices,
-                        )
-                        if isinstance(selection_result, Mapping):
-                            selected_id = selection_result.get(
-                                "selected_candidate_id"
-                            )
-                            required_receipt = {
-                                "style_selection_request_sha256": selection_result.get(
-                                    "request_sha256"
-                                ),
-                                "style_selection_response_choice": selection_result.get(
-                                    "response_choice"
-                                ),
-                                "style_selection_model": selection_result.get("model"),
-                                "style_selection_reasoning_effort": selection_result.get(
-                                    "reasoning_effort"
-                                ),
-                            }
-                            if (
-                                not isinstance(selected_id, str)
-                                or not isinstance(
-                                    required_receipt["style_selection_request_sha256"],
-                                    str,
-                                )
-                                or type(
-                                    required_receipt["style_selection_response_choice"]
-                                ) is not int
-                                or not isinstance(
-                                    required_receipt["style_selection_model"], str
-                                )
-                                or not isinstance(
-                                    required_receipt[
-                                        "style_selection_reasoning_effort"
-                                    ],
-                                    str,
-                                )
-                            ):
-                                raise ValueError("style selection receipt is incomplete")
-                            receipt_details = required_receipt
-                        else:
-                            selected_id = selection_result
-                        decline_reason = (
-                            "model_selection_none"
-                            if selected_id == none_id
-                            else "final_unit_pair_ambiguous"
-                        )
-                    except StageControlError:
-                        raise
-                    except Exception:
-                        selected_id = none_id
-                        decline_reason = "model_selection_unavailable"
-                    selection_details = {
-                        "unit_pair_ambiguous": True,
-                        "style_selection_below_deterministic_floor": pair.model_only,
-                        "style_selection_id": selection_id,
-                        "style_selection_candidate_ids": candidate_ids,
-                        "style_selection_candidate_count": len(candidate_ids),
-                        "style_selection_none_id": none_id,
-                        "style_selected_candidate_id": selected_id,
-                        "style_selection_method": "sol_numbered_choice",
-                        "model_selected_target": selected_id in candidate_ids,
-                        **receipt_details,
                     }
                 else:
                     selected_id = none_id
@@ -6108,6 +6203,8 @@ def project_native_emphasis(
     *,
     style_selection_resolver: Callable[..., object] | None = None,
     recorded_style_selections: Mapping[str, Mapping] | None = None,
+    style_selection_traces: list[dict] | None = None,
+    style_selection_concurrency: int | None = None,
     inventory: _ProjectionClaimInventory | None = None,
 ) -> tuple[str, list[dict], list[dict]]:
     """Apply one unified post-merge positive style overlay."""
@@ -6119,6 +6216,8 @@ def project_native_emphasis(
         artifacts,
         style_selection_resolver=style_selection_resolver,
         recorded_style_selections=recorded_style_selections,
+        style_selection_traces=style_selection_traces,
+        style_selection_concurrency=style_selection_concurrency,
         inventory=inventory,
     )
 

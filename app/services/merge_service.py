@@ -12,6 +12,7 @@ from dataclasses import dataclass, field, replace
 from typing import Literal, Mapping, Sequence, TYPE_CHECKING
 
 from config import Config
+from app.services.bounded_concurrency import run_bounded_tasks
 from app.services.abc_markdown_policy import abc_markdown_report
 from app.services.merge_artifact import (
     italic_preservation_receipt_error,
@@ -158,18 +159,7 @@ class BoundedCandidateSelector:
 
     llm: "LLM"
     events: list[dict] = field(default_factory=list)
-
-    @staticmethod
-    def _subgraph(
-        graph: CandidateGraph,
-        region_ids: tuple[str, ...],
-    ) -> CandidateGraph:
-        wanted = set(region_ids)
-        return CandidateGraph(
-            regions=tuple(
-                region for region in graph.regions if region.region_id in wanted
-            )
-        )
+    concurrency: int | None = None
 
     def __call__(
         self,
@@ -178,9 +168,14 @@ class BoundedCandidateSelector:
     ) -> SelectionResolution:
         batch_plan = candidate_store.build_selection_request_batches(graph)
         regions_by_id = {region.region_id: region for region in graph.regions}
-        decisions: list[RegionSelectionDecision] = []
-        used_sol = False
+        has_trace_api = hasattr(
+            self.llm, "resolve_candidate_selections_with_trace"
+        )
 
+        # Build ordered independent work items (high-risk Sol items keep Sol
+        # permanently for all numeric/protected-conflict regions; ordinary items
+        # run Terra first and escalate to Sol once on typed Terra failure).
+        work_items: list[tuple[str, tuple[str, ...], dict[str, str | None]]] = []
         for request in batch_plan.requests:
             request_region_ids = tuple(
                 region.region_id for region in request.regions
@@ -202,68 +197,91 @@ class BoundedCandidateSelector:
                 for region_id in request_region_ids
                 if risk_reasons[region_id] is None
             )
-
             if high_risk_ids:
-                sol_graph = self._subgraph(
-                    CandidateGraph(
-                        regions=tuple(
-                            regions_by_id[region_id]
-                            for region_id in request_region_ids
-                        )
-                    ),
-                    high_risk_ids,
+                work_items.append(("high_risk", high_risk_ids, risk_reasons))
+            if ordinary_ids:
+                work_items.append(("ordinary", ordinary_ids, risk_reasons))
+
+        def call_selector(
+            sub_graph: CandidateGraph,
+            *,
+            use_sol: bool,
+        ) -> tuple[SelectionDecisionResponse, dict | None]:
+            if has_trace_api:
+                return self.llm.resolve_candidate_selections_with_trace(
+                    candidate_store,
+                    sub_graph,
+                    use_sol=use_sol,
+                    raise_on_failure=True,
                 )
+            return (
+                self.llm.resolve_candidate_selections(
+                    candidate_store,
+                    sub_graph,
+                    use_sol=use_sol,
+                    raise_on_failure=True,
+                ),
+                None,
+            )
+
+        def execute_item(
+            item: tuple[str, tuple[str, ...], dict[str, str | None]],
+        ) -> tuple[list[RegionSelectionDecision], list[dict], list[dict], bool]:
+            kind, region_ids, risk_reasons = item
+            sub_graph = CandidateGraph(
+                regions=tuple(regions_by_id[region_id] for region_id in region_ids)
+            )
+            item_decisions: list[RegionSelectionDecision] = []
+            item_events: list[dict] = []
+            item_traces: list[dict] = []
+            item_used_sol = False
+
+            if kind == "high_risk":
                 try:
-                    sol = self.llm.resolve_candidate_selections(
-                        candidate_store,
-                        sol_graph,
-                        use_sol=True,
-                        raise_on_failure=True,
-                    )
-                    decisions.extend(sol.decisions)
-                    used_sol = True
-                    self.events.append(
+                    sol, trace = call_selector(sub_graph, use_sol=True)
+                    if trace is not None:
+                        item_traces.append(trace)
+                    item_decisions.extend(sol.decisions)
+                    item_used_sol = True
+                    item_events.append(
                         {
                             "tier": "sol",
                             "outcome": "valid",
-                            "region_ids": high_risk_ids,
+                            "region_ids": region_ids,
                             "reasons": {
                                 region_id: risk_reasons[region_id]
-                                for region_id in high_risk_ids
+                                for region_id in region_ids
                             },
                         }
                     )
                 except (CandidateSelectionFailure, ValueError, KeyError) as exc:
+                    if isinstance(exc, CandidateSelectionFailure) and exc.trace is not None:
+                        item_traces.append(exc.trace)
                     outcome = (
                         self._sol_failure_outcome(exc.reason)
                         if isinstance(exc, CandidateSelectionFailure)
                         else "authorization_failed"
                     )
-                    self.events.append(
+                    item_events.append(
                         {
                             "tier": "sol",
                             "outcome": outcome,
-                            "region_ids": high_risk_ids,
+                            "region_ids": region_ids,
                             "reasons": {
                                 region_id: risk_reasons[region_id]
-                                for region_id in high_risk_ids
+                                for region_id in region_ids
                             },
                         }
                     )
+                return item_decisions, item_events, item_traces, item_used_sol
 
-            if not ordinary_ids:
-                continue
-            region_ids = ordinary_ids
-            batch_graph = CandidateGraph(
-                regions=tuple(regions_by_id[region_id] for region_id in region_ids)
-            )
+            # Ordinary text conflict: run Terra first; escalate once to Sol on
+            # typed Terra failure.
             try:
-                terra = self.llm.resolve_candidate_selections(
-                    candidate_store,
-                    batch_graph,
-                    raise_on_failure=True,
-                )
-                self.events.append(
+                terra, trace = call_selector(sub_graph, use_sol=False)
+                if trace is not None:
+                    item_traces.append(trace)
+                item_events.append(
                     {
                         "tier": "terra",
                         "outcome": "valid",
@@ -274,14 +292,15 @@ class BoundedCandidateSelector:
                         },
                     }
                 )
-                decisions.extend(terra.decisions)
-                continue
+                item_decisions.extend(terra.decisions)
+                return item_decisions, item_events, item_traces, item_used_sol
             except CandidateSelectionFailure as exc:
-                terra_failure_reason = exc.reason
-                self.events.append(
+                if exc.trace is not None:
+                    item_traces.append(exc.trace)
+                item_events.append(
                     {
                         "tier": "terra",
-                        "outcome": terra_failure_reason,
+                        "outcome": exc.reason,
                         "region_ids": region_ids,
                         "reasons": {
                             region_id: "ordinary_text_conflict"
@@ -290,17 +309,13 @@ class BoundedCandidateSelector:
                     }
                 )
 
-            sol_graph = self._subgraph(batch_graph, region_ids)
             try:
-                sol = self.llm.resolve_candidate_selections(
-                    candidate_store,
-                    sol_graph,
-                    use_sol=True,
-                    raise_on_failure=True,
-                )
-                decisions.extend(sol.decisions)
-                used_sol = True
-                self.events.append(
+                sol, trace = call_selector(sub_graph, use_sol=True)
+                if trace is not None:
+                    item_traces.append(trace)
+                item_decisions.extend(sol.decisions)
+                item_used_sol = True
+                item_events.append(
                     {
                         "tier": "sol",
                         "outcome": "valid",
@@ -311,12 +326,14 @@ class BoundedCandidateSelector:
                     }
                 )
             except (CandidateSelectionFailure, ValueError, KeyError) as sol_exc:
+                if isinstance(sol_exc, CandidateSelectionFailure) and sol_exc.trace is not None:
+                    item_traces.append(sol_exc.trace)
                 outcome = (
                     self._sol_failure_outcome(sol_exc.reason)
                     if isinstance(sol_exc, CandidateSelectionFailure)
                     else "authorization_failed"
                 )
-                self.events.append(
+                item_events.append(
                     {
                         "tier": "sol",
                         "outcome": outcome,
@@ -326,6 +343,26 @@ class BoundedCandidateSelector:
                         },
                     }
                 )
+            return item_decisions, item_events, item_traces, item_used_sol
+
+        effective_concurrency = self.concurrency if has_trace_api else 1
+        item_results = run_bounded_tasks(
+            work_items,
+            execute_item,
+            concurrency=effective_concurrency,
+            thread_name_prefix="pdfx-select",
+        )
+
+        decisions: list[RegionSelectionDecision] = []
+        used_sol = False
+        trace_sink = getattr(self.llm, "selection_call_traces", None)
+        for item_decisions, item_events, item_traces, item_used_sol in item_results:
+            decisions.extend(item_decisions)
+            self.events.extend(item_events)
+            if has_trace_api and isinstance(trace_sink, list):
+                trace_sink.extend(item_traces)
+            if item_used_sol:
+                used_sol = True
 
         if batch_plan.fallback_region_ids:
             self.events.append(
@@ -1668,6 +1705,11 @@ def merge_source_artifacts(
     projection_inventory = None
     try:
         projection_inventory = _projection_claim_inventory(skeletons, artifacts)
+        has_style_trace_api = (
+            llm is not None
+            and hasattr(llm, "resolve_bounded_id_choice_receipt_with_trace")
+            and isinstance(getattr(llm, "selection_call_traces", None), list)
+        )
         merged_text, audit, emphasis_transformations = project_native_emphasis(
             merged_text,
             audit,
@@ -1676,7 +1718,17 @@ def merge_source_artifacts(
             style_selection_resolver=(
                 None
                 if llm is None
-                else llm.resolve_bounded_id_choice_with_receipt
+                else (
+                    llm.resolve_bounded_id_choice_receipt_with_trace
+                    if has_style_trace_api
+                    else llm.resolve_bounded_id_choice_with_receipt
+                )
+            ),
+            style_selection_traces=(
+                llm.selection_call_traces if has_style_trace_api else None
+            ),
+            style_selection_concurrency=(
+                None if has_style_trace_api else 1
             ),
             inventory=projection_inventory,
         )

@@ -44,9 +44,12 @@ class CandidateSelectionFailure(RuntimeError):
             "terra_timeout",
             "no_valid_terra_selection",
         ],
+        *,
+        trace: dict | None = None,
     ):
         super().__init__(reason)
         self.reason = reason
+        self.trace = trace
 
 
 class TokenAccumulator:
@@ -80,7 +83,10 @@ class TokenAccumulator:
 
     def summary(self) -> dict:
         with self._lock:
-            items = {key: dict(value) for key, value in self._data.items()}
+            items = {
+                key: dict(self._data[key])
+                for key in sorted(self._data)
+            }
         call_models: dict[str, set[str]] = {}
         for call_type, model in items:
             call_models.setdefault(call_type, set()).add(model)
@@ -131,7 +137,10 @@ def compute_cost(summary: dict, pricing: dict) -> tuple[float, dict]:
     total = round(total, 6)
     primary = ""
     if breakdown:
-        primary = max(breakdown.values(), key=lambda item: item["calls"])["model"]
+        primary = max(
+            sorted(breakdown.items()),
+            key=lambda kv: (kv[1]["calls"], kv[0]),
+        )[1]["model"]
     return total, {
         "model_primary": primary,
         "total_prompt_tokens": summary["total_prompt_tokens"],
@@ -384,15 +393,20 @@ class LLM:
         digest = hashlib.sha256(canonical).hexdigest()
         return {"request_sha256": digest, **core}, choices
 
-    def resolve_candidate_selections(
+    def resolve_candidate_selections_with_trace(
         self,
         candidate_store: CandidateStore,
         graph: CandidateGraph,
         *,
         use_sol: bool = False,
         raise_on_failure: bool = False,
-    ) -> SelectionDecisionResponse:
-        """Select numbered executable paths; never accept publication text."""
+    ) -> tuple[SelectionDecisionResponse, dict | None]:
+        """Select numbered executable paths without mutating shared trace lists.
+
+        Concurrent batches share only the thread-safe usage accumulator and
+        HTTP client. Callers collect returned traces (and ``exc.trace`` on
+        ``CandidateSelectionFailure``) in deterministic input order.
+        """
 
         started = time.monotonic()
         trace: dict | None = None
@@ -400,17 +414,20 @@ class LLM:
         try:
             request = candidate_store.build_selection_request(graph)
             if not request.regions:
-                return SelectionDecisionResponse(decisions=())
+                return SelectionDecisionResponse(decisions=()), None
             payload, choices = self._numbered_request(request)
             if all(not region_choices for region_choices in choices.values()):
-                return SelectionDecisionResponse(
-                    decisions=tuple(
-                        RegionSelectionDecision(
-                            region_id=region.region_id,
-                            action="keep_baseline",
+                return (
+                    SelectionDecisionResponse(
+                        decisions=tuple(
+                            RegionSelectionDecision(
+                                region_id=region.region_id,
+                                action="keep_baseline",
+                            )
+                            for region in request.regions
                         )
-                        for region in request.regions
-                    )
+                    ),
+                    None,
                 )
 
             runtime = resolve_runtime_model(
@@ -487,16 +504,15 @@ class LLM:
                     "response": parsed.model_dump(mode="json"),
                 }
             )
-            self.selection_call_traces.append(trace)
-            return SelectionDecisionResponse(decisions=tuple(decisions))
+            return SelectionDecisionResponse(decisions=tuple(decisions)), trace
         except StageControlError:
             raise
         except Exception as exc:
-            failure = CandidateSelectionFailure(_failure_reason(exc))
             if trace is not None:
+                failure_reason = _failure_reason(exc)
                 trace.update(
                     {
-                        "outcome": failure.reason,
+                        "outcome": failure_reason,
                         "elapsed_ms": round(
                             (time.monotonic() - started) * 1000, 3
                         ),
@@ -505,7 +521,9 @@ class LLM:
                 )
                 if completion is not None:
                     trace["usage"] = self._single_call_usage(completion.usage)
-                self.selection_call_traces.append(trace)
+            else:
+                failure_reason = _failure_reason(exc)
+            failure = CandidateSelectionFailure(failure_reason, trace=trace)
             logger.warning(
                 "%s source-path selection failed; retaining baseline: %s",
                 "Sol" if use_sol else "Terra",
@@ -513,7 +531,32 @@ class LLM:
             )
             if raise_on_failure:
                 raise failure from exc
-            return SelectionDecisionResponse(decisions=())
+            return SelectionDecisionResponse(decisions=()), trace
+
+    def resolve_candidate_selections(
+        self,
+        candidate_store: CandidateStore,
+        graph: CandidateGraph,
+        *,
+        use_sol: bool = False,
+        raise_on_failure: bool = False,
+    ) -> SelectionDecisionResponse:
+        """Select numbered executable paths; never accept publication text."""
+
+        try:
+            response, trace = self.resolve_candidate_selections_with_trace(
+                candidate_store,
+                graph,
+                use_sol=use_sol,
+                raise_on_failure=raise_on_failure,
+            )
+        except CandidateSelectionFailure as exc:
+            if exc.trace is not None:
+                self.selection_call_traces.append(exc.trace)
+            raise
+        if trace is not None:
+            self.selection_call_traces.append(trace)
+        return response
 
     def resolve_page_choices(self, payload: dict) -> tuple[dict[str, int], dict]:
         """Select supplied pages; return a receipt for caller-ordered collection.
@@ -631,14 +674,14 @@ class LLM:
                 trace["usage"] = self._single_call_usage(completion.usage)
             return {}, trace
 
-    def resolve_bounded_id_choice(
+    def resolve_bounded_id_choice_with_trace(
         self,
         *,
         reason: str,
         baseline_id: str,
         choices: list[dict],
-    ) -> str:
-        """Use Sol/high to return one existing application-owned ID by number."""
+    ) -> tuple[str, dict]:
+        """Use Sol/high to return ``(selected_id, trace)`` without shared list mutation."""
 
         if not 1 <= len(choices) <= MAX_BOUNDED_ID_CHOICES:
             raise ValueError(
@@ -740,42 +783,50 @@ class LLM:
                     "response": parsed.model_dump(mode="json"),
                 }
             )
-            self.selection_call_traces.append(trace)
-            return selected_id
+            return selected_id, trace
         except StageControlError:
             raise
         except Exception as exc:
-            failure = CandidateSelectionFailure(_failure_reason(exc))
+            failure_reason = _failure_reason(exc)
             trace.update(
                 {
-                    "outcome": failure.reason,
+                    "outcome": failure_reason,
                     "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
                     "error_type": type(exc).__name__,
                 }
             )
             if completion is not None:
                 trace["usage"] = self._single_call_usage(completion.usage)
-            self.selection_call_traces.append(trace)
-            raise failure from exc
+            raise CandidateSelectionFailure(failure_reason, trace=trace) from exc
 
-    def resolve_bounded_id_choice_with_receipt(
+    def resolve_bounded_id_choice(
         self,
         *,
         reason: str,
         baseline_id: str,
         choices: list[dict],
-    ) -> dict[str, object]:
-        """Return one existing ID together with its executable numeric trace binding."""
+    ) -> str:
+        """Use Sol/high to return one existing application-owned ID by number."""
 
-        trace_count = len(self.selection_call_traces)
-        selected_id = self.resolve_bounded_id_choice(
-            reason=reason,
-            baseline_id=baseline_id,
-            choices=choices,
-        )
-        if len(self.selection_call_traces) != trace_count + 1:
-            raise RuntimeError("bounded ID selection did not emit exactly one trace")
-        trace = self.selection_call_traces[-1]
+        try:
+            selected_id, trace = self.resolve_bounded_id_choice_with_trace(
+                reason=reason,
+                baseline_id=baseline_id,
+                choices=choices,
+            )
+        except CandidateSelectionFailure as exc:
+            if exc.trace is not None:
+                self.selection_call_traces.append(exc.trace)
+            raise
+        self.selection_call_traces.append(trace)
+        return selected_id
+
+    @staticmethod
+    def _receipt_from_bounded_id_trace(
+        reason: str,
+        selected_id: str,
+        trace: dict,
+    ) -> dict[str, object]:
         request = trace.get("request")
         response = trace.get("response")
         decisions = response.get("decisions") if isinstance(response, dict) else None
@@ -797,6 +848,44 @@ class LLM:
             "model": trace.get("model"),
             "reasoning_effort": trace.get("reasoning_effort"),
         }
+
+    def resolve_bounded_id_choice_receipt_with_trace(
+        self,
+        *,
+        reason: str,
+        baseline_id: str,
+        choices: list[dict],
+    ) -> tuple[dict[str, object], dict]:
+        """Thread-safe receipt + trace resolution without shared trace-list mutation."""
+
+        selected_id, trace = self.resolve_bounded_id_choice_with_trace(
+            reason=reason,
+            baseline_id=baseline_id,
+            choices=choices,
+        )
+        return self._receipt_from_bounded_id_trace(reason, selected_id, trace), trace
+
+    def resolve_bounded_id_choice_with_receipt(
+        self,
+        *,
+        reason: str,
+        baseline_id: str,
+        choices: list[dict],
+    ) -> dict[str, object]:
+        """Return one existing ID together with its executable numeric trace binding."""
+
+        try:
+            receipt, trace = self.resolve_bounded_id_choice_receipt_with_trace(
+                reason=reason,
+                baseline_id=baseline_id,
+                choices=choices,
+            )
+        except CandidateSelectionFailure as exc:
+            if exc.trace is not None:
+                self.selection_call_traces.append(exc.trace)
+            raise
+        self.selection_call_traces.append(trace)
+        return receipt
 
     def review_image_context(self, image: dict) -> ImageTextReviewResponse:
         """Classify image metadata; the response never enters publication text."""
