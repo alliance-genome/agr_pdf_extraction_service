@@ -16,7 +16,13 @@ from typing import Iterable
 NATIVE_STYLE_SCHEMA = "pdfx-native-style"
 NATIVE_STYLE_CONTRACT_VERSION = "native-style-v1"
 NATIVE_STYLE_MEDIA_TYPE = "application/vnd.alliance.pdfx-native-style+json"
+_CAMEL_BOUNDARY_1 = re.compile(r"([a-z])([A-Z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _FONT_STYLE_TOKEN = re.compile(r"[a-z]+")
+_DELIMITED_ITALIC_SUFFIX = re.compile(r"\.(?:bi|i)(?:$|\+)", re.IGNORECASE)
+_EXPLICIT_ITALIC_TOKENS = frozenset(
+    {"it", "ita", "ital", "italic", "italics", "oblique", "kursiv"}
+)
 
 
 def _json_bytes(value: object) -> bytes:
@@ -46,23 +52,44 @@ def unavailable_native_style_bytes(source: str, reason: str) -> bytes:
     )
 
 
+_STYLE_SEGMENT_DELIMITER = re.compile(r"[-,_]")
+_OLD_ITALIC_SCRIPT_RE = re.compile(r"\bold\s+italic\b", re.IGNORECASE)
+
+
 def font_name_is_explicit_italic(font_name: str) -> bool:
     """Recognize explicit PostScript-style italic/oblique name components.
 
-    This intentionally does not infer style from font family, slant geometry, or
-    publication-specific names. Missing/unknown metadata makes no claim.
+    When a PostScript style delimiter (``-``, ``,``, or ``_``) is present, only
+    the style component(s) after the family name are inspected so script names
+    like ``NotoSansOldItalic-Regular`` are not misclassified. Splits CamelCase
+    boundaries for compound styles (e.g. ``BoldItalic``, ``SemiBoldIt``,
+    ``BoldOblique``), excludes the ``Old Italic`` script family name (both
+    spaced and CamelCase), and recognizes delimited publisher ``.I`` / ``.BI``
+    suffixes (e.g. ``AdvOTce3d9a73.I``).
     """
 
     name = font_name.strip().lstrip("/")
+    if not name:
+        return False
     if "+" in name:
         prefix, remainder = name.split("+", 1)
         if len(prefix) == 6 and prefix.isalpha():
             name = remainder
-    tokens = _FONT_STYLE_TOKEN.findall(name.casefold())
+    if _DELIMITED_ITALIC_SUFFIX.search(name):
+        return True
+    if _STYLE_SEGMENT_DELIMITER.search(name):
+        _family, style_part = _STYLE_SEGMENT_DELIMITER.split(name, 1)
+        inspect_target = style_part
+    else:
+        inspect_target = name
+    split_name = _CAMEL_BOUNDARY_2.sub(r"\1 \2", inspect_target)
+    split_name = _CAMEL_BOUNDARY_1.sub(r"\1 \2", split_name)
+    split_name = _OLD_ITALIC_SCRIPT_RE.sub(" ", split_name)
+    tokens = _FONT_STYLE_TOKEN.findall(split_name.casefold())
     return any(
-        token in {"it", "ita", "italic", "italics", "oblique", "kursiv"}
-        or token.startswith("italic")
-        or token.startswith("oblique")
+        token in _EXPLICIT_ITALIC_TOKENS
+        or "italic" in token
+        or "oblique" in token
         for token in tokens
     )
 
@@ -248,8 +275,24 @@ def _alto_native_style_source(source) -> bytes:
             style_id = node.attrib.get("ID")
             if style_id:
                 style_value = node.attrib.get("FONTSTYLE", "")
+                font_family = node.attrib.get("FONTFAMILY", "")
                 style_tokens = set(style_value.casefold().split())
-                styles[style_id] = ("italics" in style_tokens, style_value)
+                style_is_italic = (
+                    "italics" in style_tokens or "italic" in style_tokens
+                )
+                family_is_italic = font_name_is_explicit_italic(font_family)
+                is_italic = style_is_italic or family_is_italic
+                if style_is_italic:
+                    recorded_style = style_value
+                elif family_is_italic:
+                    recorded_style = (
+                        f"{style_value} {font_family}".strip()
+                        if style_value
+                        else font_family
+                    )
+                else:
+                    recorded_style = style_value or font_family
+                styles[style_id] = (is_italic, recorded_style)
             node.clear()
             continue
         if local == "TextLine" and current_lines is not None:

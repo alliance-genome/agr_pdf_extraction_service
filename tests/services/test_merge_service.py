@@ -2863,3 +2863,322 @@ def test_merge_reuses_projection_inventory_and_precommit_abc_report(monkeypatch)
     assert merge_inventory_calls == 1
     assert validator_inventory_calls == 1
     assert abc_calls == 1
+
+
+def test_role_relocation_boundary_shingle_is_discounted_while_real_repetition_remains():
+    audit = [
+        {
+            "output_byte_start": 0,
+            "output_byte_end": 100,
+            "source": "docling",
+            "artifact_digest": "a" * 64,
+            "source_byte_start": 0,
+            "source_byte_end": 100,
+        },
+        {
+            "output_byte_start": 100,
+            "output_byte_end": 104,
+            "source": "deterministic_markup",
+            "artifact_digest": None,
+            "source_byte_start": 0,
+            "source_byte_end": 4,
+            "transformation": "alliance_figure_label_heading",
+        },
+        {
+            "output_byte_start": 104,
+            "output_byte_end": 220,
+            "source": "docling",
+            "artifact_digest": "a" * 64,
+            "source_byte_start": 500,
+            "source_byte_end": 616,
+        },
+        {
+            "output_byte_start": 220,
+            "output_byte_end": 340,
+            "source": "docling",
+            "artifact_digest": "a" * 64,
+            "source_byte_start": 900,
+            "source_byte_end": 1020,
+        },
+    ]
+    relocation_events = [{"operation": "alliance_figure_legend_role_order"}]
+
+    # Cross-seam shingle (both ranges cross relocation seams) is discounted.
+    seam_shingle = [
+        {
+            "kind": "long_token_shingle",
+            "output_count": 2,
+            "max_source_count": 0,
+            "output_byte_ranges": [[50, 110], [210, 260]],
+        }
+    ]
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            seam_shingle, audit, relocation_events
+        )
+        == []
+    )
+    # Without a verified relocation event, the same diagnostic is retained.
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            seam_shingle, audit, []
+        )
+        == seam_shingle
+    )
+    # Paragraph-fingerprint diagnostics are never discounted.
+    para_dup = [
+        {
+            "kind": "paragraph_fingerprint",
+            "output_count": 2,
+            "max_source_count": 0,
+            "output_byte_ranges": [[50, 110], [210, 260]],
+        }
+    ]
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            para_dup, audit, relocation_events
+        )
+        == para_dup
+    )
+    # Non-seam shingles inside contiguous spans are still retained.
+    real_shingle = [
+        {
+            "kind": "long_token_shingle",
+            "output_count": 2,
+            "max_source_count": 0,
+            "output_byte_ranges": [[10, 80], [230, 300]],
+        }
+    ]
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            real_shingle, audit, relocation_events
+        )
+        == real_shingle
+    )
+    # Re-emitted same source bytes across a seam must NEVER be discounted.
+    reemitted_audit = [
+        {
+            "output_byte_start": 0,
+            "output_byte_end": 100,
+            "source": "docling",
+            "artifact_digest": "a" * 64,
+            "source_byte_start": 0,
+            "source_byte_end": 100,
+        },
+        {
+            "output_byte_start": 100,
+            "output_byte_end": 200,
+            "source": "docling",
+            "artifact_digest": "a" * 64,
+            "source_byte_start": 0,
+            "source_byte_end": 100,
+        },
+    ]
+    reemitted_shingle = [
+        {
+            "kind": "long_token_shingle",
+            "output_count": 2,
+            "max_source_count": 0,
+            "output_byte_ranges": [[10, 90], [110, 190]],
+        }
+    ]
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            reemitted_shingle, reemitted_audit, relocation_events
+        )
+        == reemitted_shingle
+    )
+    # Mixed-source join created by role relocation is discounted when absent
+    # from pre_role_adjacencies, while a pre-existing gap is NOT discounted.
+    mixed_audit = [
+        {
+            "output_byte_start": 0,
+            "output_byte_end": 80,
+            "source": "marker",
+            "artifact_digest": "m" * 64,
+            "source_byte_start": 0,
+            "source_byte_end": 80,
+        },
+        {
+            "output_byte_start": 80,
+            "output_byte_end": 160,
+            "source": "docling",
+            "artifact_digest": "d" * 64,
+            "source_byte_start": 200,
+            "source_byte_end": 280,
+        },
+    ]
+    mixed_shingle = [
+        {
+            "kind": "long_token_shingle",
+            "output_count": 2,
+            "max_source_count": 1,
+            "output_byte_ranges": [[10, 45], [50, 120]],
+        }
+    ]
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            mixed_shingle,
+            mixed_audit,
+            relocation_events,
+            pre_role_adjacencies=frozenset(),
+        )
+        == []
+    )
+    pre_existing = merge_service_module._source_audit_adjacencies(mixed_audit)
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            mixed_shingle,
+            mixed_audit,
+            relocation_events,
+            pre_role_adjacencies=pre_existing,
+        )
+        == mixed_shingle
+    )
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            seam_shingle,
+            audit,
+            relocation_events,
+            assembly_had_repetition=True,
+        )
+        == seam_shingle
+    )
+
+    # Overlapping shingle windows over a single emitted block (not re-emitted
+    # source bytes) are still discounted when both ranges cross relocation seams.
+    overlap_audit = [
+        {"source": "marker", "artifact_digest": "d1", "source_byte_start": 0, "source_byte_end": 60, "output_byte_start": 0, "output_byte_end": 60},
+        {"source": "marker", "artifact_digest": "d1", "source_byte_start": 300, "source_byte_end": 360, "output_byte_start": 60, "output_byte_end": 120},
+        {"source": "marker", "artifact_digest": "d1", "source_byte_start": 600, "source_byte_end": 660, "output_byte_start": 120, "output_byte_end": 180},
+    ]
+    overlap_shingle = [
+        {
+            "kind": "long_token_shingle",
+            "output_count": 2,
+            "max_source_count": 0,
+            "output_byte_ranges": [[20, 110], [70, 160]],
+        }
+    ]
+    assert (
+        merge_service_module._filter_role_relocation_boundary_repetitions(
+            overlap_shingle,
+            overlap_audit,
+            relocation_events,
+            pre_role_adjacencies=frozenset(),
+        )
+        == []
+    )
+
+
+def test_title_abstract_heading_italics_and_fallback_bundle_reload(monkeypatch, tmp_path):
+    from app.services.merge_artifact import load_merge_bundle
+
+    text = (
+        "# Regulation of dpp in Drosophila\n\n"
+        "We show that wg regulates dorsal wing growth across larval stages in flies.\n\n"
+        "## Expression of en in embryos\n\n"
+        "Body prose mentions hh signaling.\n"
+    )
+    artifact = SourceArtifact.from_text("marker", text)
+    native = NativeStructureArtifact.for_test(
+        "marker",
+        artifact,
+        json.dumps(
+            {
+                "block_type": "Document",
+                "children": [
+                    {
+                        "block_type": "Page",
+                        "children": [
+                            {
+                                "id": "/page/0/Title/0",
+                                "block_type": "Title",
+                                "html": "<h1>Regulation of <i>dpp</i> in <i>Drosophila</i></h1>",
+                            },
+                            {
+                                "id": "/page/0/Text/1",
+                                "block_type": "Text",
+                                "html": "<p>We show that <i>wg</i> regulates dorsal wing growth across larval stages in flies.</p>",
+                            },
+                            {
+                                "id": "/page/0/SectionHeader/2",
+                                "block_type": "SectionHeader",
+                                "html": "<h2>Expression of <i>en</i> in embryos</h2>",
+                            },
+                            {
+                                "id": "/page/0/Text/3",
+                                "block_type": "Text",
+                                "html": "<p>Body prose mentions <i>hh</i> signaling.</p>",
+                            },
+                        ],
+                    }
+                ],
+            }
+        ).encode(),
+    )
+    skeleton = build_document_skeleton(artifact, native)
+    evidence = completion_evidence_for_finished_artifacts({"marker": artifact})
+
+    merged, metrics, audit = merge_source_artifacts(
+        "",
+        "",
+        text,
+        None,
+        completion_evidence=evidence,
+        native_structures={"marker": native},
+        baseline_requirements=FRAGMENT_REQUIREMENTS,
+    )
+    assert "# Regulation of *dpp* in *Drosophila*" in merged
+    assert "We show that *wg* regulates" in merged
+    assert "## Expression of *en* in embryos" in merged
+    assert "Body prose mentions *hh* signaling." in merged
+    assert metrics["abc_markdown"]["valid"] is True
+    assert metrics["semantic_payload_reader"]["reader_contract_pass"] is True
+
+    # Persist and reload a late repetition fallback bundle with skeletons.
+    calls = 0
+
+    def rep_once(_t, _s):
+        nonlocal calls
+        calls += 1
+        return [{"kind": "paragraph"}] if calls == 1 else []
+
+    monkeypatch.setattr(merge_service_module, "repetition_diagnostics_metric", rep_once)
+    fb_merged, fb_metrics, fb_audit = merge_source_artifacts(
+        "",
+        "",
+        text,
+        None,
+        completion_evidence=evidence,
+        native_structures={"marker": native},
+        baseline_requirements=FRAGMENT_REQUIREMENTS,
+    )
+    persist_merge_bundle(
+        merged_path=str(tmp_path / "merged.md"),
+        metrics_path=str(tmp_path / "metrics.json"),
+        audit_path=str(tmp_path / "audit.json"),
+        text=fb_merged,
+        metrics=fb_metrics,
+        audit=fb_audit,
+        artifacts={"marker": artifact},
+        skeletons={"marker": skeleton},
+        expected_contract_id=Config.MERGE_CONTRACT_ID,
+        page_provenance_bytes=_bundle_page_provenance(fb_merged, fb_metrics, fb_audit),
+        pdf_sha256=TEST_PDF_SHA256,
+        source_page_map_sha256=_bundle_source_page_map_sha256(fb_metrics),
+    )
+    reloaded = load_merge_bundle(
+        merged_path=str(tmp_path / "merged.md"),
+        metrics_path=str(tmp_path / "metrics.json"),
+        audit_path=str(tmp_path / "audit.json"),
+        artifacts={"marker": artifact},
+        expected_contract_id=Config.MERGE_CONTRACT_ID,
+        expected_native_structure_receipt_digests=fb_metrics["native_structure_receipt_digests"],
+        expected_skeleton_candidate_ids=fb_metrics["document_skeleton_candidate_ids"],
+        expected_skeleton_candidate_projection_ids=fb_metrics["document_skeleton_candidate_projection_ids"],
+        expected_pdf_sha256=TEST_PDF_SHA256,
+        expected_source_page_map_sha256=_bundle_source_page_map_sha256(fb_metrics),
+        skeletons={"marker": skeleton},
+    )
+    assert reloaded == (fb_merged, fb_metrics, fb_audit)

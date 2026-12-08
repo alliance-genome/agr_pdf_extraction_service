@@ -102,9 +102,125 @@ _PROJECTION_LIST_MARKER = re.compile(rb"^\s*(?:[-+*]|\d+[.)]|\[\d+\])\s+")
 # Soft hyphens are invisible and normalized out of Docling Markdown, though the
 # native sidecars keep them, so they must not count as tokens when aligning.
 _PROJECTION_TOKEN = re.compile(r"\w+|[^\w\s\u00ad]", re.UNICODE)
+_PROJECTION_WORD_TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 _FROZEN_NATIVE_MAPPING_UNIT_TYPES = frozenset(
     {"paragraph", "list", "figure_caption"}
 )
+_NATIVE_STYLE_MAPPING_UNIT_TYPES = _FROZEN_NATIVE_MAPPING_UNIT_TYPES | {"heading"}
+_PERIOD_SPACE_GAP = re.compile(r"^\.\s+$")
+_GENUS_INITIAL_BEFORE_PERIOD = re.compile(r"(?:^|\W)[A-Z]$")
+_LINE_END_HYPHEN_CHARS = ("-", "\u00ad", "\u2010")
+_FRONT_PROSE_SENTENCE_RE = re.compile(r"[a-z]{2,}[.?!](?:\s|$)")
+_NUMBERED_AFFILIATION_RE = re.compile(r"^\d{1,2}\.\s+[A-Z]")
+_FRONT_METADATA_PREFIXES = (
+    "orcids:",
+    "categories:",
+    "keywords:",
+    "key words:",
+    "correspondence:",
+    "received:",
+    "received ",
+    "accepted:",
+    "accepted ",
+    "published:",
+    "published online",
+    "doi:",
+    "http://",
+    "https://",
+    "copyright",
+    "©",
+    "open access",
+    "research article",
+    "brief report",
+    "short communication",
+    "department of",
+    "division of",
+    "faculty of",
+    "institute of",
+    "laboratory of",
+    "lab of",
+    "university of",
+    "school of",
+    "college of",
+    "center for",
+    "centre for",
+    "section of",
+    "unit of",
+    "program in",
+    "programme in",
+    "hospital ",
+)
+_FRONT_LOWERCASE_FUNCTION_WORDS = frozenset(
+    {
+        "of",
+        "and",
+        "for",
+        "in",
+        "the",
+        "at",
+        "on",
+        "to",
+        "by",
+        "with",
+        "de",
+        "la",
+        "du",
+        "des",
+        "van",
+        "von",
+        "und",
+        "et",
+    }
+)
+
+
+def _is_front_abstract_paragraph(raw_text: str, visible_text: str) -> bool:
+    """Return True only for unheaded front-matter abstract prose paragraphs.
+
+    Excludes author lists (including multi-author bylines ending in a period),
+    numbered and unnumbered Title-Case affiliations, ORCIDs, categories,
+    correspondence, dates, and short metadata lines while still admitting
+    concise prose abstracts (including those with allele superscripts).
+    """
+
+    stripped_visible = visible_text.strip()
+    if len(stripped_visible) < 40:
+        return False
+    lower_raw = raw_text.lstrip().casefold()
+    if (
+        lower_raw.startswith("<sup>")
+        or "orcid.org/" in lower_raw
+        or "@" in raw_text
+    ):
+        return False
+    lower_visible = stripped_visible.casefold()
+    if lower_visible.startswith(_FRONT_METADATA_PREFIXES):
+        return False
+    raw_bytes = raw_text.encode("utf-8")
+    if (
+        _BULLET_AFFILIATION.match(raw_bytes)
+        or _BARE_AFFILIATION.match(raw_bytes)
+        or _NUMBERED_AFFILIATION_RE.match(stripped_visible)
+    ):
+        return False
+    words = _PROJECTION_WORD_TOKEN.findall(stripped_visible)
+    if len(words) < 7:
+        return False
+    if _FRONT_PROSE_SENTENCE_RE.search(stripped_visible) is None:
+        return False
+    content_words = [
+        word
+        for word in words
+        if len(word) >= 2
+        and word[0].isalpha()
+        and word.casefold() not in _FRONT_LOWERCASE_FUNCTION_WORDS
+    ]
+    if not content_words:
+        return False
+    lowercase_words = sum(word[0].islower() for word in content_words)
+    return lowercase_words * 2 >= len(content_words)
+
+
 _SOURCE_ORDER = {"grobid": 3, "docling": 2, "marker": 1}
 _BACK_ROLE_KEYS = {
     "acknowledgments",
@@ -265,6 +381,8 @@ class NativeOccurrenceHint:
     native_visible_text: str | None = None
     native_emphasis_spans: tuple[NativeEmphasisSpan, ...] = ()
     unit_type: str = "paragraph"
+    page_numbers: tuple[int, ...] = ()
+    native_role: str | None = None
 
     @property
     def native_emphasis_count(self) -> int:
@@ -324,6 +442,8 @@ class SkeletonOccurrence:
     native_visible_text: str | None = None
     native_emphasis_spans: tuple[NativeEmphasisSpan, ...] = ()
     native_unit_type: str | None = None
+    page_numbers: tuple[int, ...] = ()
+    native_role: str | None = None
 
     @property
     def native_emphasis_count(self) -> int:
@@ -351,6 +471,8 @@ class DocumentSkeleton:
     native_style_occurrences: tuple[NativeStyleOccurrence, ...] = ()
     unmapped_native_occurrences: tuple[NativeOccurrenceHint, ...] = ()
     unmapped_native_style_occurrences: tuple[NativeOccurrenceHint, ...] = ()
+    rejected_native_style_orders: frozenset[int] = frozenset()
+    rejected_native_style_spans: frozenset[tuple[int, str]] = frozenset()
     native_style_emphasis_count: int = 0
     mapped_native_style_emphasis_count: int = 0
     unmapped_native_style_emphasis_count: int = 0
@@ -621,28 +743,6 @@ def _grobid_occurrence_hints(native_bytes: bytes) -> tuple[NativeOccurrenceHint,
         raise ValueError("GROBID native root must be TEI")
     hints: list[NativeOccurrenceHint] = []
 
-    for index, node in enumerate(root.iter()):
-        if _local_name(node.tag) != "title":
-            continue
-        if not any(
-            _local_name(parent.tag) == "titleStmt" and node in list(parent)
-            for parent in root.iter()
-        ):
-            continue
-        identity = _identity(_node_text(node))
-        if identity:
-            hints.append(
-                NativeOccurrenceHint(
-                    native_id=_native_id(node, f"tei-title-{index}"),
-                    identity=identity,
-                    native_order=len(hints),
-                    region="front",
-                )
-            )
-        break
-
-    payload_nodes = {"head", "p", "figDesc", "formula", "note", "biblStruct"}
-
     def is_explicit_italic(node: ET.Element) -> bool:
         return _local_name(node.tag) == "hi" and "italic" in " ".join(
             str(node.attrib.get(key, ""))
@@ -681,7 +781,62 @@ def _grobid_occurrence_hints(native_bytes: bytes) -> tuple[NativeOccurrenceHint,
             for start, end in sorted(ranges)
         )
 
-    def visit(node: ET.Element, region: OccurrenceRegion) -> None:
+    def parse_coords_pages(coordinates: str | None) -> tuple[int, ...]:
+        if not coordinates:
+            return ()
+        pages_found: list[int] = []
+        for part in coordinates.split(";"):
+            token = part.split(",", 1)[0].strip()
+            if not token:
+                continue
+            try:
+                value = int(token)
+            except ValueError:
+                continue
+            if value >= 1 and value not in pages_found:
+                pages_found.append(value)
+        return tuple(pages_found)
+
+    for index, node in enumerate(root.iter()):
+        if _local_name(node.tag) != "title":
+            continue
+        if not any(
+            _local_name(parent.tag) == "titleStmt" and node in list(parent)
+            for parent in root.iter()
+        ):
+            continue
+        identity = _identity(_node_text(node))
+        if identity:
+            native_visible_text, native_emphasis_spans = (
+                visible_text_and_italic_spans(node)
+            )
+            page_numbers = parse_coords_pages(node.attrib.get("coords"))
+            hints.append(
+                NativeOccurrenceHint(
+                    native_id=_native_id(node, f"tei-title-{index}"),
+                    identity=identity,
+                    native_order=len(hints),
+                    page_no=page_numbers[0] if page_numbers else None,
+                    region="front",
+                    native_emphasis_occurrence_ids=tuple(
+                        span.occurrence_id for span in native_emphasis_spans
+                    ),
+                    native_visible_text=native_visible_text,
+                    native_emphasis_spans=native_emphasis_spans,
+                    unit_type="heading",
+                    page_numbers=page_numbers,
+                )
+            )
+        break
+
+    payload_nodes = {"head", "p", "figDesc", "formula", "note", "biblStruct"}
+
+    def visit(
+        node: ET.Element,
+        region: OccurrenceRegion,
+        *,
+        native_role: str | None = None,
+    ) -> None:
         local = _local_name(node.tag)
         if local in payload_nodes:
             identity = _identity(_node_text(node))
@@ -689,19 +844,13 @@ def _grobid_occurrence_hints(native_bytes: bytes) -> tuple[NativeOccurrenceHint,
                 native_visible_text, native_emphasis_spans = (
                     visible_text_and_italic_spans(node)
                 )
-                page_no = None
-                coordinates = node.attrib.get("coords")
-                if coordinates:
-                    try:
-                        page_no = int(coordinates.split(",", 1)[0])
-                    except ValueError:
-                        page_no = None
+                page_numbers = parse_coords_pages(node.attrib.get("coords"))
                 hints.append(
                     NativeOccurrenceHint(
                         native_id=_native_id(node, f"tei-unit-{len(hints)}"),
                         identity=identity,
                         native_order=len(hints),
-                        page_no=page_no,
+                        page_no=page_numbers[0] if page_numbers else None,
                         region=region,
                         native_emphasis_occurrence_ids=tuple(
                             span.occurrence_id for span in native_emphasis_spans
@@ -714,15 +863,21 @@ def _grobid_occurrence_hints(native_bytes: bytes) -> tuple[NativeOccurrenceHint,
                             "formula": "equation",
                             "biblStruct": "reference",
                         }.get(local, "paragraph"),
+                        page_numbers=page_numbers,
+                        native_role=(
+                            native_role if local == "p" else None
+                        ),
                     )
                 )
             return
         for child in node:
-            visit(child, region)
+            visit(child, region, native_role=native_role)
 
     for node in root.iter():
         local = _local_name(node.tag)
-        if local == "body":
+        if local == "abstract":
+            visit(node, "front", native_role="abstract")
+        elif local == "body":
             visit(node, "body")
         elif local == "back":
             visit(node, "back")
@@ -755,12 +910,20 @@ def _docling_occurrence_hints(native_bytes: bytes) -> tuple[NativeOccurrenceHint
         if not identity:
             continue
         native_emphasis_spans = explicit_italic_spans(item)
-        page_no = None
+        page_numbers_list: list[int] = []
         provenance = item.get("prov")
-        if isinstance(provenance, list) and provenance and isinstance(provenance[0], dict):
-            value = provenance[0].get("page_no")
-            if type(value) is int and value >= 1:
-                page_no = value
+        if isinstance(provenance, list):
+            for entry in provenance:
+                if isinstance(entry, dict):
+                    value = entry.get("page_no")
+                    if (
+                        type(value) is int
+                        and value >= 1
+                        and value not in page_numbers_list
+                    ):
+                        page_numbers_list.append(value)
+        page_numbers = tuple(page_numbers_list)
+        page_no = page_numbers[0] if page_numbers else None
         label = str(item.get("label", "")).casefold()
         if label in {"reference", "bibliography"} or (
             label == "section_header" and identity in _BACK_ROLE_KEYS
@@ -782,6 +945,7 @@ def _docling_occurrence_hints(native_bytes: bytes) -> tuple[NativeOccurrenceHint
                 native_visible_text=native_visible_text,
                 native_emphasis_spans=native_emphasis_spans,
                 unit_type={
+                    "title": "heading",
                     "section_header": "heading",
                     "list_item": "list",
                     "caption": "figure_caption",
@@ -789,6 +953,7 @@ def _docling_occurrence_hints(native_bytes: bytes) -> tuple[NativeOccurrenceHint
                     "bibliography": "reference",
                     "formula": "equation",
                 }.get(label, "paragraph"),
+                page_numbers=page_numbers,
             )
         )
     return tuple(hints)
@@ -920,6 +1085,9 @@ def _marker_occurrence_hints(native_bytes: bytes) -> tuple[NativeOccurrenceHint,
                                 else "paragraph"
                             ),
                         ),
+                        page_numbers=(
+                            (node_page_no,) if node_page_no is not None else ()
+                        ),
                     )
                 )
             return region
@@ -1022,12 +1190,21 @@ def _map_native_style_occurrences(
     native: NativeStructureArtifact,
     occurrences: list[SkeletonOccurrence],
     hints: tuple[NativeOccurrenceHint, ...],
-) -> tuple[NativeStyleOccurrence, ...]:
-    """Map PDF lines by ordered exact tokens; ambiguous lines abstain."""
+) -> tuple[
+    tuple[NativeStyleOccurrence, ...],
+    frozenset[int],
+    frozenset[tuple[int, str]],
+]:
+    """Map italic-bearing PDF lines by ordered exact tokens; ambiguous lines abstain.
+
+    Returns ``(mapped, rejected_native_orders, rejected_native_spans)`` so
+    projection will not retry ambiguously matched lines or broken hyphen-edge
+    italic spans as standalone auxiliary donors.
+    """
 
     searchable = []
     for index, occurrence in enumerate(occurrences):
-        if occurrence.unit_type not in _FROZEN_NATIVE_MAPPING_UNIT_TYPES:
+        if occurrence.unit_type not in _NATIVE_STYLE_MAPPING_UNIT_TYPES:
             continue
         raw = artifact.raw_utf8[
             occurrence.source_byte_start : occurrence.source_byte_end
@@ -1038,38 +1215,135 @@ def _map_native_style_occurrences(
         _profile, visible = analysis
         keys = tuple(token.key for token in _projection_tokens(visible))
         if keys:
-            searchable.append((index, occurrence, keys))
+            occurrence_pages = (
+                occurrence.page_numbers
+                if occurrence.page_numbers
+                else (
+                    (occurrence.page_no,)
+                    if occurrence.page_no is not None
+                    else ()
+                )
+            )
+            searchable.append((index, occurrence, occurrence_pages, keys))
 
-    mapped = []
-    cursor = 0
-    for hint in hints:
-        if not hint.identity:
-            continue
-        hint_keys = tuple(
-            token.key for token in _projection_tokens(hint.native_visible_text or "")
-        )
-        if not hint_keys:
-            continue
-        candidates = []
-        for index, occurrence, keys in searchable:
-            if index < cursor:
+    def find_unique_candidates(
+        query_keys: tuple[str, ...],
+        page_no: int | None,
+        min_index: int,
+    ) -> tuple[list[tuple[int, SkeletonOccurrence, tuple[int, ...]]], bool]:
+        found = []
+        total_hits = 0
+        query_len = len(query_keys)
+        for index, occurrence, occurrence_pages, keys in searchable:
+            if index < min_index:
                 continue
             if (
-                hint.page_no is not None
-                and occurrence.page_no is not None
-                and hint.page_no != occurrence.page_no
+                page_no is not None
+                and occurrence_pages
+                and page_no not in occurrence_pages
             ):
                 continue
+            if len(keys) < query_len:
+                continue
             count = sum(
-                keys[start : start + len(hint_keys)] == hint_keys
-                for start in range(0, len(keys) - len(hint_keys) + 1)
+                keys[start : start + query_len] == query_keys
+                for start in range(0, len(keys) - query_len + 1)
             )
-            if count == 1:
-                candidates.append((index, occurrence))
+            if count:
+                total_hits += count
+                if total_hits > 1:
+                    return [], True
+                found.append((index, occurrence, occurrence_pages))
+        return (found, False) if total_hits == 1 else ([], False)
+
+    mapped = []
+    rejected_orders: set[int] = set()
+    rejected_spans: set[tuple[int, str]] = set()
+    page_cursors: dict[int, int] = {}
+    previous_line_hyphenated: dict[int | None, bool] = {}
+    for hint in hints:
+        raw_line = hint.native_visible_text or ""
+        ended_with_hyphen = raw_line.rstrip().endswith(_LINE_END_HYPHEN_CHARS)
+        prev_hyphenated = previous_line_hyphenated.get(hint.page_no, False)
+        previous_line_hyphenated[hint.page_no] = ended_with_hyphen
+        if not hint.identity or not hint.native_emphasis_spans:
+            continue
+        hint_tokens = _projection_tokens(raw_line)
+        hint_keys = tuple(token.key for token in hint_tokens)
+        if not hint_keys:
+            continue
+        min_index = (
+            page_cursors.get(hint.page_no, 0)
+            if hint.page_no is not None
+            else 0
+        )
+        match_keys = hint_keys
+        effective_spans = hint.native_emphasis_spans
+        candidates, ambiguous = find_unique_candidates(
+            match_keys, hint.page_no, min_index
+        )
+        if ambiguous:
+            rejected_orders.add(hint.native_order)
+            continue
+        if not candidates and (ended_with_hyphen or prev_hyphenated):
+            trim_start = 0
+            trim_end = len(hint_tokens)
+            if ended_with_hyphen:
+                if (
+                    trim_end > trim_start
+                    and hint_keys[trim_end - 1] in _LINE_END_HYPHEN_CHARS
+                ):
+                    trim_end -= 1
+                if trim_end > trim_start and any(
+                    ch.isalnum() for ch in hint_keys[trim_end - 1]
+                ):
+                    trim_end -= 1
+            if (
+                prev_hyphenated
+                and trim_end > trim_start
+                and any(ch.isalnum() for ch in hint_keys[trim_start])
+            ):
+                trim_start += 1
+            trimmed = hint_keys[trim_start:trim_end]
+            word_count = sum(
+                any(ch.isalnum() for ch in token) for token in trimmed
+            )
+            interior_spans = (
+                tuple(
+                    span
+                    for span in hint.native_emphasis_spans
+                    if hint_tokens[trim_start].visible_start <= span.visible_start
+                    and span.visible_end <= hint_tokens[trim_end - 1].visible_end
+                )
+                if trim_start < trim_end
+                else ()
+            )
+            interior_span_ids = {span.occurrence_id for span in interior_spans}
+            for span in hint.native_emphasis_spans:
+                if span.occurrence_id not in interior_span_ids:
+                    rejected_spans.add((hint.native_order, span.occurrence_id))
+            if not interior_spans:
+                rejected_orders.add(hint.native_order)
+                continue
+            if trimmed and trimmed != hint_keys and word_count >= 3:
+                match_keys = trimmed
+                candidates, trimmed_ambiguous = find_unique_candidates(
+                    match_keys, hint.page_no, min_index
+                )
+                if trimmed_ambiguous:
+                    rejected_orders.add(hint.native_order)
+                    continue
+                if len(candidates) == 1:
+                    effective_spans = interior_spans
         if len(candidates) != 1:
             continue
-        index, occurrence = candidates[0]
-        cursor = index
+        index, occurrence, occurrence_pages = candidates[0]
+        if (
+            hint.page_no is not None
+            and occurrence_pages
+            and len(match_keys) >= 4
+        ):
+            page_cursors[hint.page_no] = index
         mapped.append(
             NativeStyleOccurrence(
                 occurrence_id=_digest_parts(
@@ -1086,11 +1360,11 @@ def _map_native_style_occurrences(
                     occurrence.region, occurrence.unit_type
                 ),
                 source_unit_id=occurrence.unit_id,
-                native_visible_text=hint.native_visible_text or "",
-                native_emphasis_spans=hint.native_emphasis_spans,
+                native_visible_text=raw_line,
+                native_emphasis_spans=effective_spans,
             )
         )
-    return tuple(mapped)
+    return tuple(mapped), frozenset(rejected_orders), frozenset(rejected_spans)
 
 
 def build_document_skeleton(
@@ -1319,6 +1593,16 @@ def build_document_skeleton(
                     if native_occurrence is None
                     else native_occurrence.unit_type
                 ),
+                page_numbers=(
+                    ()
+                    if native_occurrence is None
+                    else native_occurrence.page_numbers
+                ),
+                native_role=(
+                    None
+                    if native_occurrence is None
+                    else native_occurrence.native_role
+                ),
             )
         )
     mapped_native_orders = {
@@ -1403,9 +1687,15 @@ def build_document_skeleton(
                 native_visible_text=hint.native_visible_text,
                 native_emphasis_spans=hint.native_emphasis_spans,
                 native_unit_type=hint.unit_type,
+                page_numbers=hint.page_numbers,
+                native_role=hint.native_role,
             )
-    native_style_occurrences = (
-        ()
+    (
+        native_style_occurrences,
+        rejected_native_style_orders,
+        rejected_native_style_spans,
+    ) = (
+        ((), frozenset(), frozenset())
         if native is None
         else _map_native_style_occurrences(
             artifact, native, occurrences, style_hints
@@ -1452,7 +1742,8 @@ def build_document_skeleton(
     unmapped_native_style_occurrences = tuple(
         hint
         for hint in style_hints
-        if hint.native_order not in mapped_native_style_orders
+        if hint.native_emphasis_spans
+        and hint.native_order not in mapped_native_style_orders
     )
     mapped_body_emphasis_count = sum(
         occurrence.native_emphasis_count
@@ -1517,13 +1808,12 @@ def build_document_skeleton(
         native_style_occurrences=native_style_occurrences,
         unmapped_native_occurrences=unmapped_native_occurrences,
         unmapped_native_style_occurrences=unmapped_native_style_occurrences,
+        rejected_native_style_orders=rejected_native_style_orders,
+        rejected_native_style_spans=rejected_native_style_spans,
         native_style_emphasis_count=native_style_emphasis_count,
         mapped_native_style_emphasis_count=mapped_native_style_emphasis_count,
         unmapped_native_style_emphasis_count=(
-            sum(
-                hint.native_emphasis_count
-                for hint in unmapped_native_style_occurrences
-            )
+            native_style_emphasis_count - mapped_native_style_emphasis_count
         ),
         auxiliary_native_style_body_emphasis_count=sum(
             hint.native_emphasis_count
@@ -2669,6 +2959,7 @@ class _ProjectionUnitPair:
     ambiguous: bool
     candidates: tuple[tuple[_ProjectionTarget, float], ...]
     model_only: bool = False
+    exact_containment: bool = False
 
 
 @dataclass(frozen=True)
@@ -2731,16 +3022,37 @@ class _SharedCharacterAlignment:
         ]
         if not source_indexes:
             return None
-        mapped_indexes = [
-            self.source_to_target[index]
+        matched_pairs = [
+            (index, self.source_to_target[index])
             for index in source_indexes
             if self.source_to_target[index] is not None
         ]
+        mapped_indexes = [target_index for _src_index, target_index in matched_pairs]
         if not mapped_indexes or any(
             right <= left
             for left, right in zip(mapped_indexes, mapped_indexes[1:])
         ):
             return None
+        source_count = len(source_indexes)
+        mapped_count = len(mapped_indexes)
+        target_char_span = mapped_indexes[-1] - mapped_indexes[0] + 1
+        if source_count <= 2:
+            if mapped_count != source_count or target_char_span != source_count:
+                return None
+        else:
+            has_contiguous_pair = any(
+                right_src == left_src + 1 and right_tgt == left_tgt + 1
+                for (left_src, left_tgt), (right_src, right_tgt) in zip(
+                    matched_pairs, matched_pairs[1:]
+                )
+            )
+            if (
+                mapped_count < 2
+                or not has_contiguous_pair
+                or mapped_count * 3 < source_count * 2
+                or mapped_count * 3 < target_char_span * 2
+            ):
+                return None
         target_start = self.target_positions[mapped_indexes[0]]
         target_end = self.target_positions[mapped_indexes[-1]] + 1
         if expand_complete_tokens:
@@ -2763,8 +3075,25 @@ class _SharedCharacterAlignment:
                     and target_start < token.visible_end
                 ]
                 if overlapping_target_tokens:
-                    target_start = overlapping_target_tokens[0].visible_start
-                    target_end = overlapping_target_tokens[-1].visible_end
+                    expanded_start = overlapping_target_tokens[0].visible_start
+                    expanded_end = overlapping_target_tokens[-1].visible_end
+                    expanded_chars, _ = _alignment_characters(
+                        self.target[expanded_start:expanded_end]
+                    )
+                    if source_count <= 3:
+                        source_span_chars, _ = _alignment_characters(
+                            self.source[source_start:source_end]
+                        )
+                        if (
+                            mapped_count != source_count
+                            or target_char_span != source_count
+                            or expanded_chars != source_span_chars
+                        ):
+                            return None
+                    elif mapped_count * 3 < len(expanded_chars) * 2:
+                        return None
+                    target_start = expanded_start
+                    target_end = expanded_end
         if target_end <= target_start:
             return None
         return _CharacterIntervalMapping(
@@ -3100,16 +3429,26 @@ def _projection_donor_spine(
         else:
             donor_claims[id(donor)].append(claim)
 
+    title_unit_ids = {
+        heading.unit_id
+        for heading in skeleton.headings
+        if heading.role == "title"
+    }
+    front_donor_unit_ids: set[str] = set()
     native_style_unit_ids = {
         style.source_unit_id
         for style in skeleton.native_style_occurrences
-        if style.region == "body" and style.native_emphasis_spans
+        if style.region in {"body", "front"} and style.native_emphasis_spans
     }
     for source_ordinal, occurrence in enumerate(skeleton.occurrences):
-        if effective_occurrence_region(
+        effective_region = effective_occurrence_region(
             occurrence.region, occurrence.unit_type
-        ) != "body":
+        )
+        if effective_region not in {"body", "front"}:
             continue
+        raw_text = artifact.raw_utf8[
+            occurrence.source_byte_start : occurrence.source_byte_end
+        ].decode("utf-8", errors="strict")
         visible = _projection_source_visible(artifact, occurrence)
         native_text_only = False
         if (
@@ -3124,6 +3463,17 @@ def _projection_donor_spine(
             native_text_only = True
         if not visible or not _projection_tokens(visible):
             continue
+        if effective_region == "front":
+            if (
+                occurrence.unit_id not in title_unit_ids
+                and occurrence.native_role != "abstract"
+                and not (
+                    occurrence.unit_type == "paragraph"
+                    and _is_front_abstract_paragraph(raw_text, visible)
+                )
+            ):
+                continue
+            front_donor_unit_ids.add(occurrence.unit_id)
         donor = register_donor(
             _ProjectionDonor(
                 occurrence,
@@ -3142,10 +3492,17 @@ def _projection_donor_spine(
         by_unit[occurrence.unit_id] = donor
 
     for occurrence in skeleton.occurrences:
-        if (
-            effective_occurrence_region(occurrence.region, occurrence.unit_type)
-            != "body"
+        effective_region = effective_occurrence_region(
+            occurrence.region, occurrence.unit_type
+        )
+        if effective_region == "body":
+            claim_protected = True
+        elif (
+            effective_region == "front"
+            and occurrence.unit_id in front_donor_unit_ids
         ):
+            claim_protected = False
+        else:
             continue
         donor = by_unit.get(occurrence.unit_id)
         for span in occurrence.native_emphasis_spans:
@@ -3155,17 +3512,27 @@ def _projection_donor_spine(
                 span=span,
                 native_visible_text=occurrence.native_visible_text,
                 evidence_kind="native_document",
-                protected=True,
+                protected=claim_protected,
                 source_unit_id=occurrence.unit_id,
             )
 
     for hint in skeleton.unmapped_native_occurrences:
-        if hint.region != "body" or not hint.native_emphasis_spans:
+        if not hint.native_emphasis_spans:
+            continue
+        visible = hint.native_visible_text or ""
+        if hint.region == "body":
+            claim_protected = True
+        elif hint.region == "front" and (
+            hint.unit_type == "heading"
+            or hint.native_role == "abstract"
+            or _is_front_abstract_paragraph(visible, visible)
+        ):
+            claim_protected = False
+        else:
             continue
         occurrence = _standalone_projection_occurrence(
             source, hint, evidence_kind="native_document"
         )
-        visible = hint.native_visible_text or ""
         donor = (
             None
             if not visible or not _projection_tokens(visible)
@@ -3185,12 +3552,19 @@ def _projection_donor_spine(
                 span=span,
                 native_visible_text=visible,
                 evidence_kind="native_document",
-                protected=True,
+                protected=claim_protected,
                 source_unit_id=occurrence.unit_id,
             )
 
     for style in skeleton.native_style_occurrences:
-        if style.region != "body":
+        if style.region == "body":
+            claim_protected = True
+        elif (
+            style.region == "front"
+            and style.source_unit_id in front_donor_unit_ids
+        ):
+            claim_protected = False
+        else:
             continue
         donor = by_unit.get(style.source_unit_id)
         style_line_digest = hashlib.sha256(
@@ -3208,14 +3582,26 @@ def _projection_donor_spine(
                 span=span,
                 native_visible_text=style.native_visible_text,
                 evidence_kind="native_style",
-                protected=True,
+                protected=claim_protected,
                 source_unit_id=style.source_unit_id,
                 style_line_digest=style_line_digest,
                 source_unit_digest=source_unit_digest,
             )
 
     for hint in skeleton.unmapped_native_style_occurrences:
-        if hint.region != "body" or not hint.native_emphasis_spans:
+        if (
+            hint.region != "body"
+            or not hint.native_emphasis_spans
+            or hint.native_order in skeleton.rejected_native_style_orders
+        ):
+            continue
+        eligible_spans = tuple(
+            span
+            for span in hint.native_emphasis_spans
+            if (hint.native_order, span.occurrence_id)
+            not in skeleton.rejected_native_style_spans
+        )
+        if not eligible_spans:
             continue
         occurrence = _standalone_projection_occurrence(
             source, hint, evidence_kind="native_style"
@@ -3238,7 +3624,7 @@ def _projection_donor_spine(
             if not visible
             else hashlib.sha256(visible.encode("utf-8")).hexdigest()
         )
-        for span in hint.native_emphasis_spans:
+        for span in eligible_spans:
             add_claim(
                 donor,
                 original_occurrence_id=occurrence.occurrence_id,
@@ -3347,31 +3733,84 @@ def _projection_claim_inventory(
     )
 
 
-def _final_projection_targets(text: str) -> list[_ProjectionTarget]:
+def _final_projection_targets(
+    text: str,
+    *,
+    audit: Sequence[Mapping] | None = None,
+    skeletons: Mapping[SourceName, DocumentSkeleton] | None = None,
+) -> list[_ProjectionTarget]:
     """Scan final Markdown directly and expose existing emphasis coordinates."""
 
     final_artifact = SourceArtifact.from_text("marker", text)
     final_skeleton = build_document_skeleton(final_artifact, None)
+    final_title_unit_ids = {
+        heading.unit_id
+        for heading in final_skeleton.headings
+        if heading.role == "title"
+    }
+    native_abstract_identities: set[str] = set()
+    if skeletons:
+        for skeleton in skeletons.values():
+            for occ in skeleton.occurrences:
+                if occ.native_role == "abstract" and occ.native_visible_text:
+                    native_abstract_identities.add(
+                        _identity(occ.native_visible_text)
+                    )
+            for hint in skeleton.unmapped_native_occurrences:
+                if hint.native_role == "abstract" and hint.identity:
+                    native_abstract_identities.add(hint.identity)
     targets: list[_ProjectionTarget] = []
     for ordinal, occurrence in enumerate(final_skeleton.occurrences):
         effective_region = effective_occurrence_region(
             occurrence.region, occurrence.unit_type
         )
-        if effective_region != "body" and not (
-            effective_region == "front" and occurrence.unit_type == "heading"
+        if effective_region not in {"body", "front"}:
+            continue
+        if (
+            effective_region == "front"
+            and occurrence.unit_id not in final_title_unit_ids
+            and occurrence.unit_type != "paragraph"
         ):
             continue
         raw = final_artifact.raw_utf8[
             occurrence.source_byte_start : occurrence.source_byte_end
         ]
+        raw_text = raw.decode("utf-8", errors="strict")
         analysis = _inline_italic_analysis(
-            raw.decode("utf-8", errors="strict"), occurrence.unit_type
+            raw_text, occurrence.unit_type
         )
         if analysis is None:
             continue
         profile, _normalized_visible = analysis
         if not profile.visible_text or not _projection_tokens(profile.visible_text):
             continue
+        if (
+            effective_region == "front"
+            and occurrence.unit_id not in final_title_unit_ids
+        ):
+            is_native_abstract = (
+                _identity(profile.visible_text) in native_abstract_identities
+            )
+            if not is_native_abstract and audit is not None and skeletons:
+                unit_span = StructuralUnitSpan(
+                    unit_id=occurrence.unit_id,
+                    source="marker",
+                    artifact_digest=final_artifact.digest,
+                    unit_type=occurrence.unit_type,
+                    byte_start=occurrence.source_byte_start,
+                    byte_end=occurrence.source_byte_end,
+                    comparison_key="",
+                )
+                is_native_abstract = any(
+                    bound_occ.native_role == "abstract"
+                    for bound_occ in _bound_occurrences_for_output_unit(
+                        unit_span, audit, skeletons
+                    )
+                )
+            if not is_native_abstract and not _is_front_abstract_paragraph(
+                raw_text, profile.visible_text
+            ):
+                continue
         content_offset = 0
         if occurrence.unit_type == "list":
             marker = _PROJECTION_LIST_MARKER.match(raw)
@@ -3483,6 +3922,155 @@ def _projection_unit_pairs(
                 candidates=((target, 100.0),),
             )
 
+    alignment_cache = {} if alignment_cache is None else alignment_cache
+
+    def target_maps_claim(
+        donor: _ProjectionDonor,
+        target: _ProjectionTarget,
+        *,
+        protected_only: bool,
+    ) -> bool:
+        cache_key = (
+            donor.occurrence.occurrence_id,
+            target.occurrence.occurrence_id,
+        )
+        if cache_key not in alignment_cache:
+            alignment_cache[cache_key] = _shared_character_alignment(
+                donor.native_visible_text, target.visible
+            )
+        alignment = alignment_cache[cache_key]
+        return alignment is not None and any(
+            (claim.protected or not protected_only)
+            and claim.donor_visible_start is not None
+            and claim.donor_visible_end is not None
+            and alignment.interval(
+                claim.donor_visible_start,
+                claim.donor_visible_end,
+            )
+            is not None
+            for claim in donor.claims
+        )
+
+    def unique_word_bounded_containment(
+        needle: str,
+        haystack: str,
+    ) -> int:
+        count = 0
+        start = 0
+        needle_len = len(needle)
+        haystack_len = len(haystack)
+        while True:
+            pos = haystack.find(needle, start)
+            if pos < 0:
+                break
+            end = pos + needle_len
+            left_ok = pos == 0 or not haystack[pos - 1].isalnum()
+            right_ok = end == haystack_len or not haystack[end].isalnum()
+            if left_ok and right_ok:
+                count += 1
+                if count > 1:
+                    return count
+            start = pos + 1
+        return count
+
+    def unique_spine_match(
+        needle: str,
+        units: tuple[StructuralUnitSpan, ...],
+    ) -> int | None:
+        matched_index: int | None = None
+        total_hits = 0
+        needle_len = len(needle)
+        for idx, unit in enumerate(units):
+            haystack = unit.comparison_key
+            if len(haystack) < needle_len:
+                continue
+            hits = unique_word_bounded_containment(needle, haystack)
+            if hits:
+                total_hits += hits
+                if total_hits > 1:
+                    return None
+                matched_index = idx
+        return matched_index if total_hits == 1 else None
+
+    # Forward exact containment: unique donor passage contained inside one
+    # longer final target unit (occurring once across donors and once across
+    # targets, including exact whole-unit matches).
+    for donor_index, donor in enumerate(donors):
+        if donor_index in pairs or not donor.claims:
+            continue
+        donor_key = donor_units[donor_index].comparison_key
+        if (
+            len(donor_key) < 24
+            or len(_PROJECTION_WORD_TOKEN.findall(donor_key)) < 4
+        ):
+            continue
+        if unique_spine_match(donor_key, donor_units) != donor_index:
+            continue
+        target_index = unique_spine_match(donor_key, target_units)
+        if (
+            target_index is not None
+            and len(target_units[target_index].comparison_key) > len(donor_key)
+        ):
+            target = targets[target_index]
+            pairs[donor_index] = _ProjectionUnitPair(
+                target=target,
+                similarity=100.0,
+                ambiguous=False,
+                candidates=((target, 100.0),),
+                exact_containment=True,
+            )
+
+    # Reverse exact containment: one long donor paragraph split into one or
+    # more unique final target units (each target occurring once across targets
+    # and once across donors). Multi-target splits carry all claim-mappable
+    # targets into _split_incompatible_projection_donors so each claim lands
+    # unambiguously in its own split paragraph.
+    unique_contained_by_donor: dict[int, list[int]] = {}
+    for target_index, target_unit in enumerate(target_units):
+        target_key = target_unit.comparison_key
+        if (
+            len(target_key) < 24
+            or len(_PROJECTION_WORD_TOKEN.findall(target_key)) < 4
+        ):
+            continue
+        if unique_spine_match(target_key, target_units) != target_index:
+            continue
+        donor_index = unique_spine_match(target_key, donor_units)
+        if (
+            donor_index is not None
+            and donor_index not in pairs
+            and donors[donor_index].claims
+            and len(donor_units[donor_index].comparison_key) > len(target_key)
+        ):
+            unique_contained_by_donor.setdefault(donor_index, []).append(
+                target_index
+            )
+    for donor_index, candidate_target_indexes in unique_contained_by_donor.items():
+        donor = donors[donor_index]
+        mappable_targets = [
+            targets[idx]
+            for idx in candidate_target_indexes
+            if target_maps_claim(donor, targets[idx], protected_only=False)
+        ]
+        if len(mappable_targets) == 1:
+            target = mappable_targets[0]
+            pairs[donor_index] = _ProjectionUnitPair(
+                target=target,
+                similarity=100.0,
+                ambiguous=False,
+                candidates=((target, 100.0),),
+                exact_containment=True,
+            )
+        elif len(mappable_targets) > 1:
+            pairs[donor_index] = _ProjectionUnitPair(
+                target=mappable_targets[0],
+                similarity=100.0,
+                ambiguous=True,
+                candidates=tuple((target, 100.0) for target in mappable_targets),
+                model_only=False,
+                exact_containment=True,
+            )
+
     aligned = _align_to_baseline(
         target_units,
         donor_units,
@@ -3527,34 +4115,6 @@ def _projection_unit_pairs(
                 ambiguous=match.ambiguous,
                 candidates=candidate_pairs,
             )
-    alignment_cache = {} if alignment_cache is None else alignment_cache
-
-    def target_maps_claim(
-        donor: _ProjectionDonor,
-        target: _ProjectionTarget,
-        *,
-        protected_only: bool,
-    ) -> bool:
-        cache_key = (
-            donor.occurrence.occurrence_id,
-            target.occurrence.occurrence_id,
-        )
-        if cache_key not in alignment_cache:
-            alignment_cache[cache_key] = _shared_character_alignment(
-                donor.native_visible_text, target.visible
-            )
-        alignment = alignment_cache[cache_key]
-        return alignment is not None and any(
-            (claim.protected or not protected_only)
-            and claim.donor_visible_start is not None
-            and claim.donor_visible_end is not None
-            and alignment.interval(
-                claim.donor_visible_start,
-                claim.donor_visible_end,
-            )
-            is not None
-            for claim in donor.claims
-        )
 
     # Structural alignment proposes publication-unit correspondences, but it is
     # not executable style evidence by itself.  A proposal that cannot map any
@@ -3701,11 +4261,22 @@ def _split_incompatible_projection_donors(
 
     for donor_index, donor in enumerate(donors):
         pair = pairs.get(donor_index)
-        protected = [claim for claim in donor.claims if claim.protected]
-        if pair is None or len(protected) <= 1:
+        if pair is None:
+            append_donor(donor, list(donor.claims))
+            continue
+        splittable = (
+            [
+                claim
+                for claim in donor.claims
+                if claim.donor_visible_start is not None
+                and claim.donor_visible_end is not None
+            ]
+            if pair.exact_containment
+            else [claim for claim in donor.claims if claim.protected]
+        )
+        if len(splittable) <= 1:
             expanded_index = append_donor(donor, list(donor.claims))
-            if pair is not None:
-                retained_pairs[expanded_index] = pair
+            retained_pairs[expanded_index] = pair
             continue
 
         candidate_scores = {
@@ -3725,17 +4296,17 @@ def _split_incompatible_projection_donors(
         )
         coverage = {
             candidate.occurrence.occurrence_id: mapped_claims(
-                donor, candidate, protected
+                donor, candidate, splittable
             )
             for candidate, _score in candidates
         }
-        if any(len(claims) == len(protected) for claims in coverage.values()):
+        if any(len(claims) == len(splittable) for claims in coverage.values()):
             expanded_index = append_donor(donor, list(donor.claims))
             retained_pairs[expanded_index] = pair
             continue
 
         changed = True
-        auxiliary = [claim for claim in donor.claims if not claim.protected]
+        splittable_ids = {claim.claim_id for claim in splittable}
         primary_target = pair.target
         primary_claims = coverage.get(
             primary_target.occurrence.occurrence_id, []
@@ -3756,7 +4327,8 @@ def _split_incompatible_projection_donors(
             [
                 claim
                 for claim in donor.claims
-                if claim.claim_id in primary_ids or not claim.protected
+                if claim.claim_id in primary_ids
+                or claim.claim_id not in splittable_ids
             ],
         )
         compatible_candidates = tuple(
@@ -3783,10 +4355,10 @@ def _split_incompatible_projection_donors(
         )
 
         remaining = [
-            claim for claim in protected if claim.claim_id not in primary_ids
+            claim for claim in splittable if claim.claim_id not in primary_ids
         ]
         while remaining:
-            candidate, _score = min(
+            candidate, candidate_score = min(
                 candidates,
                 key=lambda item: (
                     -sum(
@@ -3811,8 +4383,26 @@ def _split_incompatible_projection_donors(
             ]
             if not group:
                 group = [remaining[0]]
-            append_donor(donor, group)
+            group_index = append_donor(donor, group)
             grouped_ids = {claim.claim_id for claim in group}
+            if pair.exact_containment and grouped_ids <= candidate_ids:
+                group_compatible = tuple(
+                    (cand, score)
+                    for cand, score in candidates
+                    if grouped_ids
+                    <= {
+                        claim.claim_id
+                        for claim in coverage[cand.occurrence.occurrence_id]
+                    }
+                )
+                retained_pairs[group_index] = _ProjectionUnitPair(
+                    target=candidate,
+                    similarity=candidate_score,
+                    ambiguous=len(group_compatible) > 1,
+                    candidates=group_compatible,
+                    model_only=False,
+                    exact_containment=True,
+                )
             remaining = [
                 claim for claim in remaining if claim.claim_id not in grouped_ids
             ]
@@ -4045,7 +4635,9 @@ def _compile_positive_style_overlay(
 
     if inventory is None:
         inventory = _projection_claim_inventory(skeletons, artifacts)
-    targets = _final_projection_targets(text)
+    targets = _final_projection_targets(
+        text, audit=audit, skeletons=skeletons
+    )
     events: list[dict] = []
     mapped_by_target: dict[str, list[dict]] = {}
     recorded_style_selections = recorded_style_selections or {}
@@ -4550,9 +5142,19 @@ def _compile_positive_style_overlay(
                 continue
             previous_end = max(item["visible_end"] for item in components[-1])
             gap = target.visible[previous_end : record["visible_start"]]
-            if record["visible_start"] <= previous_end or not any(
-                character.isalnum() for character in gap
-            ):
+            should_merge_gap = (
+                record["visible_start"] <= previous_end
+                or (bool(gap) and gap.isspace())
+                or (
+                    bool(_PERIOD_SPACE_GAP.fullmatch(gap))
+                    and bool(
+                        _GENUS_INITIAL_BEFORE_PERIOD.search(
+                            target.visible[:previous_end]
+                        )
+                    )
+                )
+            )
+            if should_merge_gap:
                 components[-1].append(record)
             else:
                 components.append([record])
