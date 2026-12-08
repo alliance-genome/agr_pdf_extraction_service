@@ -47,6 +47,7 @@ def upgrade():
             nullable=False,
             server_default=sa.text("CURRENT_TIMESTAMP"),
         ),
+        if_not_exists=True,
     )
 
     op.create_index(
@@ -54,6 +55,7 @@ def upgrade():
         "pdfx_v2_job",
         ["state", "created_at"],
         postgresql_where=sa.text("state IN ('queued', 'running')"),
+        if_not_exists=True,
     )
 
     # Grant least-privilege DML on the new table to the runtime app role when present.
