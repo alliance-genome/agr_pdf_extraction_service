@@ -1202,6 +1202,287 @@ def _map_native_style_occurrences(
     italic spans as standalone auxiliary donors.
     """
 
+    def plain_alpha_identity(value: str) -> str:
+        # Letters only (never strip "< ... >" as an HTML tag) so comparison
+        # lines whose operators or thresholds differ are detected cleanly.
+        unescaped = html.unescape(value)
+        return "".join(
+            ch.casefold()
+            for ch in unicodedata.normalize("NFC", unescaped)
+            if ch.isalpha()
+        )
+
+    def style_line_identity_with_offsets(
+        value: str, *, drop_alpha_ascii_hyphen: bool = False
+    ) -> tuple[str, str, tuple[int, ...]]:
+        # Preserve comparison operators (<, >, =, <=, >=), decimal points
+        # before digits (1.5, .5), and signs (+, -, Unicode minus) while
+        # mapping each identity char back to its offset in unescaped NFC text
+        # so match boundaries can be checked on the original visible text.
+        normalized = unicodedata.normalize("NFC", html.unescape(value))
+        out_chars: list[str] = []
+        offsets: list[int] = []
+        n_chars = len(normalized)
+        for pos, ch in enumerate(normalized):
+            if ch.isalnum() or ch in "<>=\u2264\u2265":
+                folded = ch.casefold()
+                out_chars.append(folded)
+                offsets.extend([pos] * len(folded))
+            elif (
+                ch == "."
+                and pos + 1 < n_chars
+                and normalized[pos + 1].isdigit()
+                and (pos == 0 or not normalized[pos - 1].isalpha())
+            ):
+                out_chars.append(".")
+                offsets.append(pos)
+            elif ch in "+-\u2212":
+                if (
+                    drop_alpha_ascii_hyphen
+                    and ch == "-"
+                    and pos > 0
+                    and normalized[pos - 1].isalpha()
+                    and pos + 1 < n_chars
+                    and normalized[pos + 1].isalpha()
+                ):
+                    # Preserve ASCII minus inside marker combinations carrying
+                    # '+' or Unicode '−' (e.g. "GFP-CD8+") so it is never
+                    # conflated with an unsigned token ("GFPCD8+").
+                    tok_start = pos
+                    while tok_start > 0 and (
+                        normalized[tok_start - 1].isalnum()
+                        or normalized[tok_start - 1] in "+-\u2212"
+                    ):
+                        tok_start -= 1
+                    tok_end = pos + 1
+                    while tok_end < n_chars and (
+                        normalized[tok_end].isalnum()
+                        or normalized[tok_end] in "+-\u2212"
+                    ):
+                        tok_end += 1
+                    token_text = normalized[tok_start:tok_end]
+                    if not any(
+                        c in "+\u2212" for c in token_text
+                    ) and not token_text.endswith("-"):
+                        continue
+                out_chars.append("-" if ch == "\u2212" else ch)
+                offsets.append(pos)
+        return "".join(out_chars), normalized, tuple(offsets)
+
+    def style_line_identity(
+        value: str, *, drop_alpha_ascii_hyphen: bool = False
+    ) -> str:
+        return style_line_identity_with_offsets(
+            value, drop_alpha_ascii_hyphen=drop_alpha_ascii_hyphen
+        )[0]
+
+    def has_valid_visible_match_boundaries(
+        text: str,
+        start_char: int,
+        end_char: int,
+        *,
+        ignore_adjacent_signs: bool = False,
+    ) -> bool:
+        tlen = len(text)
+        if start_char < 0 or end_char <= start_char or end_char > tlen:
+            return False
+        first = text[start_char]
+        last = text[end_char - 1]
+        if start_char > 0:
+            prev = text[start_char - 1]
+            # Reject mid-word / mid-number starts ("Treated" in "Untreated",
+            # "CycE" in "MyCycE", "5" in "15").
+            if first.isalnum() and prev.isalnum():
+                return False
+            # Reject unsigned/decimal prefixes starting mid-number ("5" in
+            # "-5"/".5"/"1.5", ".5"/".5e-3" in "-.5"/"1.5"/"1.5e-3").
+            if not ignore_adjacent_signs and first.isdigit() and prev in "-\u2212+.":
+                return False
+            if (
+                first == "."
+                and start_char + 1 < tlen
+                and text[start_char + 1].isdigit()
+                and (
+                    prev.isdigit()
+                    or (not ignore_adjacent_signs and prev in "-\u2212+")
+                )
+            ):
+                return False
+            # Reject signed exponent suffix starting inside scientific notation
+            # ("-5 M" in "1e-5 M").
+            if (
+                first in "-\u2212+"
+                and start_char >= 2
+                and prev in "eE"
+                and text[start_char - 2].isdigit()
+            ):
+                return False
+        if end_char < tlen:
+            nxt = text[end_char]
+            # Reject mid-word / mid-number ends ("1" in "15" / "1e-5") and
+            # trailing attached signs/hyphens ("CD20." in "CD20+.", "GFP." in
+            # "GFP-CD8+").
+            if last.isalnum() and (
+                nxt.isalnum()
+                or (not ignore_adjacent_signs and nxt in "+-\u2212")
+            ):
+                return False
+            # Reject integer ending before ".digit" ("1" in "1.5").
+            if (
+                last.isdigit()
+                and end_char + 1 < tlen
+                and nxt == "."
+                and text[end_char + 1].isdigit()
+            ):
+                return False
+            # Reject "1." ending right before a digit ("n = 1." in "n = 1.5"),
+            # while allowing sentence-ending "group 1. 5 samples".
+            if (
+                last == "."
+                and end_char >= 2
+                and text[end_char - 2].isdigit()
+                and nxt.isdigit()
+            ):
+                return False
+        return True
+
+    def find_boundary_positions(
+        haystack: str,
+        needle: str,
+        visible_text: str,
+        ident_offsets: tuple[int, ...],
+        *,
+        ignore_adjacent_signs: bool = False,
+    ) -> tuple[list[int], bool]:
+        positions: list[int] = []
+        blocked = False
+        nlen = len(needle)
+        search_from = 0
+        while True:
+            pos = haystack.find(needle, search_from)
+            if pos == -1:
+                break
+            search_from = pos + 1
+            vis_start = ident_offsets[pos]
+            vis_end = ident_offsets[pos + nlen - 1] + 1
+            if not has_valid_visible_match_boundaries(
+                visible_text,
+                vis_start,
+                vis_end,
+                ignore_adjacent_signs=ignore_adjacent_signs,
+            ):
+                blocked = True
+                continue
+            positions.append(pos)
+            if len(positions) > 1:
+                break
+        return positions, blocked
+
+    def comparison_skeleton(value: str) -> str:
+        normalized = unicodedata.normalize("NFC", html.unescape(value)).casefold()
+        collapsed = re.sub(
+            r"[<>=\u2264\u2265]+\s*(?:[+\-\u2212]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+\-\u2212]?\d+)?)?",
+            " \x00 ",
+            normalized,
+        )
+        tokens = re.findall(r"\x00|[^\W_]+", collapsed, re.UNICODE)
+        return " ".join(tokens)
+
+    def skeleton_matches_with_word_boundaries(
+        haystack: str, needle: str
+    ) -> bool:
+        if not needle or "\x00" not in needle or not any(
+            ch.isalnum() for ch in needle
+        ):
+            return False
+        nlen = len(needle)
+        hlen = len(haystack)
+        search_from = 0
+        while True:
+            pos = haystack.find(needle, search_from)
+            if pos == -1:
+                return False
+            search_from = pos + 1
+            end_pos = pos + nlen
+            if pos > 0 and haystack[pos - 1] != " ":
+                continue
+            if end_pos < hlen and haystack[end_pos] != " ":
+                continue
+            return True
+
+    def has_conflicting_comparison_operator(
+        query_text: str, page_no: int | None
+    ) -> bool:
+        unescaped_query = html.unescape(query_text)
+        op_query = style_line_identity(unescaped_query)
+        has_comp = any(op in unescaped_query for op in "<>=\u2264\u2265")
+        query_has_sign = any(sign in op_query for sign in "+-")
+        alpha_query = plain_alpha_identity(unescaped_query)
+        op_skel = comparison_skeleton(unescaped_query) if has_comp else ""
+        unsigned_query = re.sub(r"[+-]", "", op_query)
+        can_check_unsigned = len(unsigned_query) >= 2 and any(
+            ch.isalnum() for ch in unsigned_query
+        )
+        for (
+            _index,
+            _occ,
+            occurrence_pages,
+            _keys,
+            _occ_tokens,
+            _visible,
+            occ_ident,
+            occ_norm_vis,
+            occ_ident_offsets,
+            _occ_dehyph,
+            _occ_dehyph_offsets,
+            occ_unsigned,
+            occ_unsigned_offsets,
+            occ_alpha,
+            occ_skel,
+        ) in searchable:
+            if (
+                page_no is not None
+                and occurrence_pages
+                and page_no not in occurrence_pages
+            ):
+                continue
+            if find_boundary_positions(
+                occ_ident, op_query, occ_norm_vis, occ_ident_offsets
+            )[0]:
+                continue
+            if has_comp and (
+                skeleton_matches_with_word_boundaries(occ_skel, op_skel)
+                or (len(alpha_query) >= 8 and alpha_query in occ_alpha)
+            ):
+                return True
+            if can_check_unsigned and (
+                query_has_sign or "+" in occ_ident or "-" in occ_ident
+            ):
+                unsigned_hits = find_boundary_positions(
+                    occ_unsigned,
+                    unsigned_query,
+                    occ_norm_vis,
+                    occ_unsigned_offsets,
+                    ignore_adjacent_signs=True,
+                )[0]
+                if unsigned_hits:
+                    if query_has_sign:
+                        return True
+                    for hit_pos in unsigned_hits:
+                        span_start = occ_unsigned_offsets[hit_pos]
+                        span_end = (
+                            occ_unsigned_offsets[
+                                hit_pos + len(unsigned_query) - 1
+                            ]
+                            + 1
+                        )
+                        if any(
+                            ch in "+-\u2212"
+                            for ch in occ_norm_vis[span_start:span_end]
+                        ):
+                            return True
+        return False
+
     searchable = []
     for index, occurrence in enumerate(occurrences):
         if occurrence.unit_type not in _NATIVE_STYLE_MAPPING_UNIT_TYPES:
@@ -1213,7 +1494,8 @@ def _map_native_style_occurrences(
         if analysis is None:
             continue
         _profile, visible = analysis
-        keys = tuple(token.key for token in _projection_tokens(visible))
+        occ_tokens = _projection_tokens(visible)
+        keys = tuple(token.key for token in occ_tokens)
         if keys:
             occurrence_pages = (
                 occurrence.page_numbers
@@ -1224,17 +1506,69 @@ def _map_native_style_occurrences(
                     else ()
                 )
             )
-            searchable.append((index, occurrence, occurrence_pages, keys))
+            occ_identity, occ_norm_vis, occ_ident_offsets = (
+                style_line_identity_with_offsets(visible)
+            )
+            occ_dehyph, _norm2, occ_dehyph_offsets = (
+                style_line_identity_with_offsets(
+                    visible, drop_alpha_ascii_hyphen=True
+                )
+            )
+            unsigned_pairs = [
+                (ch, off)
+                for ch, off in zip(occ_identity, occ_ident_offsets)
+                if ch not in "+-"
+            ]
+            occ_unsigned = "".join(ch for ch, _off in unsigned_pairs)
+            occ_unsigned_offsets = tuple(off for _ch, off in unsigned_pairs)
+            occ_alpha = plain_alpha_identity(visible)
+            occ_skeleton = comparison_skeleton(visible)
+            searchable.append(
+                (
+                    index,
+                    occurrence,
+                    occurrence_pages,
+                    keys,
+                    occ_tokens,
+                    visible,
+                    occ_identity,
+                    occ_norm_vis,
+                    occ_ident_offsets,
+                    occ_dehyph,
+                    occ_dehyph_offsets,
+                    occ_unsigned,
+                    occ_unsigned_offsets,
+                    occ_alpha,
+                    occ_skeleton,
+                )
+            )
 
     def find_unique_candidates(
         query_keys: tuple[str, ...],
         page_no: int | None,
         min_index: int,
-    ) -> tuple[list[tuple[int, SkeletonOccurrence, tuple[int, ...]]], bool]:
+    ) -> tuple[list[tuple[int, SkeletonOccurrence, tuple[int, ...]]], bool, bool]:
         found = []
         total_hits = 0
+        blocked_by_boundary = False
         query_len = len(query_keys)
-        for index, occurrence, occurrence_pages, keys in searchable:
+        for (
+            index,
+            occurrence,
+            occurrence_pages,
+            keys,
+            occ_tokens,
+            visible,
+            _occ_ident,
+            _occ_norm_vis,
+            _occ_ident_offsets,
+            _occ_dehyph,
+            _occ_dehyph_offsets,
+            _occ_unsigned,
+            _occ_unsigned_offsets,
+            _occ_plain,
+            _occ_skel,
+        ) in searchable:
             if index < min_index:
                 continue
             if (
@@ -1245,16 +1579,103 @@ def _map_native_style_occurrences(
                 continue
             if len(keys) < query_len:
                 continue
-            count = sum(
-                keys[start : start + query_len] == query_keys
-                for start in range(0, len(keys) - query_len + 1)
-            )
+            count = 0
+            for start in range(0, len(keys) - query_len + 1):
+                if keys[start : start + query_len] != query_keys:
+                    continue
+                start_char = occ_tokens[start].visible_start
+                end_char = occ_tokens[start + query_len - 1].visible_end
+                if not has_valid_visible_match_boundaries(
+                    visible, start_char, end_char
+                ):
+                    blocked_by_boundary = True
+                    continue
+                count += 1
             if count:
                 total_hits += count
                 if total_hits > 1:
-                    return [], True
+                    return [], True, False
                 found.append((index, occurrence, occurrence_pages))
-        return (found, False) if total_hits == 1 else ([], False)
+        if total_hits == 1:
+            return found, False, False
+        return [], False, blocked_by_boundary
+
+    def find_unique_identity_candidates(
+        query_identity: str,
+        page_no: int | None,
+        min_index: int,
+        *,
+        use_dehyph: bool = False,
+    ) -> tuple[list[tuple[int, SkeletonOccurrence, tuple[int, ...]]], bool, bool]:
+        if len(query_identity) < 4:
+            return [], False, False
+        allow_match = len(query_identity) >= 16
+        found = []
+        total_hits = 0
+        blocked_by_boundary = False
+        for (
+            index,
+            occurrence,
+            occurrence_pages,
+            _keys,
+            _occ_tokens,
+            _visible,
+            occ_ident,
+            occ_norm_vis,
+            occ_ident_offsets,
+            occ_dehyph,
+            occ_dehyph_offsets,
+            _occ_unsigned,
+            _occ_unsigned_offsets,
+            _occ_plain,
+            _occ_skel,
+        ) in searchable:
+            if index < min_index:
+                continue
+            if (
+                page_no is not None
+                and occurrence_pages
+                and page_no not in occurrence_pages
+            ):
+                continue
+            target_ident = occ_dehyph if use_dehyph else occ_ident
+            target_offsets = occ_dehyph_offsets if use_dehyph else occ_ident_offsets
+            if len(target_ident) < len(query_identity):
+                continue
+            positions, boundary_blocked = find_boundary_positions(
+                target_ident, query_identity, occ_norm_vis, target_offsets
+            )
+            if boundary_blocked:
+                blocked_by_boundary = True
+            if allow_match and positions:
+                total_hits += len(positions)
+                if total_hits > 1:
+                    return [], True, False
+                found.append((index, occurrence, occurrence_pages))
+        if allow_match and total_hits == 1:
+            return found, False, False
+        return [], False, blocked_by_boundary
+
+    def find_unique_dehyph_identity_candidates(
+        query_identity: str,
+        page_no: int | None,
+        min_index: int,
+    ) -> tuple[list[tuple[int, SkeletonOccurrence, tuple[int, ...]]], bool, bool]:
+        return find_unique_identity_candidates(
+            query_identity, page_no, min_index, use_dehyph=True
+        )
+
+    def match_with_page_retry(
+        matcher,
+        query,
+        page_no: int | None,
+        min_index: int,
+    ) -> tuple[list[tuple[int, SkeletonOccurrence, tuple[int, ...]]], bool, bool]:
+        found, ambig, blocked = matcher(query, page_no, min_index)
+        if found or ambig or min_index == 0 or page_no is None:
+            return found, ambig, blocked
+        retry_found, retry_ambig, retry_blocked = matcher(query, page_no, 0)
+        return retry_found, retry_ambig, (blocked or retry_blocked)
 
     mapped = []
     rejected_orders: set[int] = set()
@@ -1279,12 +1700,43 @@ def _map_native_style_occurrences(
         )
         match_keys = hint_keys
         effective_spans = hint.native_emphasis_spans
-        candidates, ambiguous = find_unique_candidates(
-            match_keys, hint.page_no, min_index
+        candidates, ambiguous, numeric_blocked = match_with_page_retry(
+            find_unique_candidates, match_keys, hint.page_no, min_index
         )
         if ambiguous:
             rejected_orders.add(hint.native_order)
             continue
+        if not candidates and not (ended_with_hyphen or prev_hyphenated):
+            strict_identity = style_line_identity(raw_line)
+            candidates, ambiguous, id_numeric_blocked = match_with_page_retry(
+                find_unique_identity_candidates,
+                strict_identity,
+                hint.page_no,
+                min_index,
+            )
+            if not candidates and not ambiguous and not id_numeric_blocked:
+                dehyph_identity = style_line_identity(
+                    raw_line, drop_alpha_ascii_hyphen=True
+                )
+                candidates, ambiguous, dehyph_blocked = match_with_page_retry(
+                    find_unique_dehyph_identity_candidates,
+                    dehyph_identity,
+                    hint.page_no,
+                    min_index,
+                )
+                id_numeric_blocked = id_numeric_blocked or dehyph_blocked
+            if ambiguous or (
+                not candidates
+                and (
+                    numeric_blocked
+                    or id_numeric_blocked
+                    or has_conflicting_comparison_operator(
+                        raw_line, hint.page_no
+                    )
+                )
+            ):
+                rejected_orders.add(hint.native_order)
+                continue
         if not candidates and (ended_with_hyphen or prev_hyphenated):
             trim_start = 0
             trim_end = len(hint_tokens)
@@ -1327,14 +1779,58 @@ def _map_native_style_occurrences(
                 continue
             if trimmed and trimmed != hint_keys and word_count >= 3:
                 match_keys = trimmed
-                candidates, trimmed_ambiguous = find_unique_candidates(
-                    match_keys, hint.page_no, min_index
+                candidates, trimmed_ambiguous, trimmed_num_blocked = match_with_page_retry(
+                    find_unique_candidates, match_keys, hint.page_no, min_index
                 )
                 if trimmed_ambiguous:
                     rejected_orders.add(hint.native_order)
                     continue
+                if not candidates:
+                    interior_text = raw_line[
+                        hint_tokens[trim_start].visible_start : hint_tokens[
+                            trim_end - 1
+                        ].visible_end
+                    ]
+                    candidates, trimmed_ambiguous, trimmed_id_num_blocked = match_with_page_retry(
+                        find_unique_identity_candidates,
+                        style_line_identity(interior_text),
+                        hint.page_no,
+                        min_index,
+                    )
+                    if (
+                        not candidates
+                        and not trimmed_ambiguous
+                        and not trimmed_id_num_blocked
+                    ):
+                        candidates, trimmed_ambiguous, trimmed_dehyph_blocked = match_with_page_retry(
+                            find_unique_dehyph_identity_candidates,
+                            style_line_identity(
+                                interior_text, drop_alpha_ascii_hyphen=True
+                            ),
+                            hint.page_no,
+                            min_index,
+                        )
+                        trimmed_id_num_blocked = (
+                            trimmed_id_num_blocked or trimmed_dehyph_blocked
+                        )
+                    if trimmed_ambiguous or (
+                        not candidates
+                        and (
+                            numeric_blocked
+                            or trimmed_num_blocked
+                            or trimmed_id_num_blocked
+                            or has_conflicting_comparison_operator(
+                                interior_text, hint.page_no
+                            )
+                        )
+                    ):
+                        rejected_orders.add(hint.native_order)
+                        continue
                 if len(candidates) == 1:
                     effective_spans = interior_spans
+            elif numeric_blocked:
+                rejected_orders.add(hint.native_order)
+                continue
         if len(candidates) != 1:
             continue
         index, occurrence, occurrence_pages = candidates[0]

@@ -4336,6 +4336,526 @@ def test_hyphen_trimming_abstains_on_ambiguous_hits_and_trimmed_italic_edges():
     assert "*wing*" not in mismatch_rendered
 
 
+def test_native_style_mapping_recovers_split_ligatures_html_entities_and_two_column_order():
+    text = (
+        "# Title\n\n## Results\n\n"
+        "First column examines early-onset MB-speci fi c Atg5 knockdown in wild-type fl ies.\n\n"
+        "Second column tests ellipsoid body ( R58H05 -Gal4&gt;UASAtg5 -RNAi; Fig. 1).\n"
+    )
+    artifact = SourceArtifact.from_text("docling", text)
+    # Emit second-column line BEFORE first-column line on the same page to simulate
+    # two-column PDF line ordering after page cursor advancement.
+    line_col2 = "Second column tests ellipsoid body (R58H05-Gal4>UAS-Atg5-RNAi; Fig. 1)."
+    line_col1 = "First column examines early-onset MB-specific Atg5 knockdown in wild-type flies."
+    style = {
+        "schema": "pdfx-native-style",
+        "contract_version": "native-style-v1",
+        "source": "docling",
+        "status": "available",
+        "pages": [{
+            "page_no": 1,
+            "lines": [
+                {
+                    "native_id": "col2-line",
+                    "text": line_col2,
+                    "italic_spans": [
+                        {"start": line_col2.index("R58H05"), "end": line_col2.index("R58H05") + 6, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "col1-line",
+                    "text": line_col1,
+                    "italic_spans": [
+                        {"start": line_col1.index("Atg5"), "end": line_col1.index("Atg5") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+            ],
+        }],
+    }
+    native = _native(
+        "docling",
+        artifact,
+        {
+            "schema_name": "DoclingDocument",
+            "body": {"children": [{"$ref": f"#/texts/{i}"} for i in range(4)]},
+            "texts": [
+                {"self_ref": "#/texts/0", "label": "title", "text": "Title", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/1", "label": "section_header", "text": "Results", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/2", "label": "text", "text": "First column examines early-onset MB-speci fi c Atg5 knockdown in wild-type fl ies.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/3", "label": "text", "text": "Second column tests ellipsoid body ( R58H05 -Gal4&gt;UASAtg5 -RNAi; Fig. 1).", "prov": [{"page_no": 1}]},
+            ],
+        },
+        style,
+    )
+    skeleton = build_document_skeleton(artifact, native)
+    assert skeleton.mapped_native_style_emphasis_count == 2
+    rendered, _audit_res, _events = project_native_emphasis(
+        text,
+        _audit(artifact),
+        {"docling": skeleton},
+        {"docling": artifact},
+    )
+    assert "MB-speci fi c *Atg5* knockdown" in rendered
+    assert "*R58H05* -Gal4&gt;" in rendered
+
+    # Identity fallback preserves comparison operators (> vs <), text between
+    # paired < ... > operators, and rejects overlapping repeated occurrences
+    # through final projection.
+    guard_text = (
+        "# Title\n\n## Results\n\n"
+        "We measured Atg5 expression at concentrations < 5 units.\n\n"
+        "Assay results showed x < 7 and y > 3 in dpp mutants.\n\n"
+        "Threshold tests had hh levels > 15 units and P < 1e5 in controls.\n\n"
+        "Gene wg was expressed. Gene wg was expressed. Gene wg was expressed.\n\n"
+        "Decimal readout showed x > 1.5 units and P < 1e-5 in en larvae.\n\n"
+        "Atg7 levels < 15 units.\n\n"
+        "A shift of \u22125 mV altered eya expression.\n\n"
+        "BarH1 was measured in group 1. 5 samples were tested.\n\n"
+        "Brm was expressed at levels > 5 units.\n\n"
+        "We measured CycE < 25 nM in controls.\n\n"
+        "E2f1 expression changed when x > .5 units.\n\n"
+        "A shift of \u2212.5 mV altered Gcm expression.\n\n"
+        "A shift of 1.5 mV altered Hh2 expression.\n\n"
+        "Untreated cells showed Mad induction.\n\n"
+        "We measured MyCycE > 15 nM in controls.\n\n"
+        "A dose of 1.5e-3 M induced Nkd expression.\n\n"
+        "A dose of 1e\u22125 M induced Otd expression.\n\n"
+        "Untreated Pan cells.\n\n"
+        "MyPax > 15 nM.\n\n"
+        "Ptc expression in CD4\u2212 cells.\n\n"
+        "We observed loss of Rbf in \u2212/\u2212 controls.\n\n"
+        "CD3\u2212\n\n"
+        "Smo expression in CD4+CD8+ cells.\n\n"
+        "Tin was measured at 5 mV.\n\n"
+        "Tsh expression in CD8 cells.\n\n"
+        "Ubx expression in CD19+ cells.\n\n"
+        "Wnt2 expression in GFP+CD8+ cells.\n\n"
+        "We measured expression of CD20+.\n\n"
+        "Zfh1 expression in GFP-CD8+ cells.\n\n"
+        "AbdA expression in GFPCD8+ cells.\n\n"
+        "AbdB expression in GFPCD8+ cells.\n\n"
+        "Antp expression in GFP-CD8+ cells.\n\n"
+        "Awh expression in GFPCD8- cells.\n\n"
+        "Bcd expression in GFP-CD8- cells.\n\n"
+        "We measured expression of GFP-CD8+ cells.\n\n"
+        "A shift of \u22125 mV altered fkh expression in flies.\n\n"
+        "A shift of 5 mV altered fkh expression in fl ies.\n"
+    )
+    guard_art = SourceArtifact.from_text("docling", guard_text)
+    line_gt = "We measured Atg5 expression at concentrations > 5 units."
+    line_paired = "Assay results showed x < 2 and y > 3 in dpp mutants."
+    line_exp = "Threshold tests had hh levels > 15 units and P < 1e-5 in controls."
+    line_prefix_num = "Threshold tests had hh levels > 1"
+    line_overlap = "Gene wg was expressed; Gene wg was expressed."
+    line_dec_prefix = "Decimal readout showed x > 1"
+    line_sci_prefix = "Decimal readout showed x > 1.5 units and P < 1"
+    line_short_op = "Atg7 levels > 15 units."
+    line_signed_num = "5 mV altered eya expression."
+    line_sentence_period = "BarH1 was measured in group 1."
+    line_leading_dot = "Brm was expressed at levels > .5 units."
+    line_tiny_op = "CycE > 15 nM."
+    line_signed_dot = "E2f1 expression changed when x > \u2212.5 units."
+    line_lead_dot_neg = ".5 mV altered Gcm expression."
+    line_lead_dot_int = ".5 mV altered Hh2 expression."
+    line_mid_word = "Treated cells showed Mad induction."
+    line_mid_gene = "CycE > 15 nM in controls."
+    line_lead_dot_sci = ".5e-3 M induced Nkd expression."
+    line_exp_suffix = "\u22125 M induced Otd expression."
+    line_short_mid_word = "Treated Pan cells."
+    line_short_mid_gene = "Pax > 15 nM."
+    line_marker_sign = "Ptc expression in CD4+ cells."
+    line_genotype_sign = "We observed loss of Rbf in +/+ controls."
+    line_short_marker = "CD3+"
+    line_adj_marker = "Smo expression in CD4-CD8+ cells."
+    line_missing_neg = "Tin was measured at \u22125 mV."
+    line_missing_plus = "Tsh expression in CD8+ cells."
+    line_extra_plus = "Ubx expression in CD19 cells."
+    line_letter_marker = "Wnt2 expression in GFP-CD8+ cells."
+    line_trailing_plus = "We measured expression of CD20."
+    line_equiv_minus = "Zfh1 expression in GFP\u2212CD8+ cells."
+    line_missing_minus = "AbdA expression in GFP\u2212CD8+ cells."
+    line_missing_ascii_minus = "AbdB expression in GFP-CD8+ cells."
+    line_extra_ascii_minus = "Antp expression in GFPCD8+ cells."
+    line_trail_ascii_neg_1 = "Awh expression in GFP-CD8- cells."
+    line_trail_ascii_neg_2 = "Bcd expression in GFPCD8- cells."
+    line_trailing_hyphen = "We measured expression of GFP."
+    line_deferred_valid = "5 mV altered fkh expression in flies."
+    guard_style = {
+        "schema": "pdfx-native-style",
+        "contract_version": "native-style-v1",
+        "source": "docling",
+        "status": "available",
+        "pages": [{
+            "page_no": 1,
+            "lines": [
+                {
+                    "native_id": "op-mismatch",
+                    "text": line_gt,
+                    "italic_spans": [
+                        {"start": line_gt.index("Atg5"), "end": line_gt.index("Atg5") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "paired-op-mismatch",
+                    "text": line_paired,
+                    "italic_spans": [
+                        {"start": line_paired.index("dpp"), "end": line_paired.index("dpp") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "exp-sign-mismatch",
+                    "text": line_exp,
+                    "italic_spans": [
+                        {"start": line_exp.index("hh"), "end": line_exp.index("hh") + 2, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "num-boundary-mismatch",
+                    "text": line_prefix_num,
+                    "italic_spans": [
+                        {"start": line_prefix_num.index("hh"), "end": line_prefix_num.index("hh") + 2, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "overlap-ambig",
+                    "text": line_overlap,
+                    "italic_spans": [
+                        {"start": line_overlap.index("wg"), "end": line_overlap.index("wg") + 2, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "dec-prefix-mismatch",
+                    "text": line_dec_prefix,
+                    "italic_spans": [
+                        {"start": line_dec_prefix.index("Decimal"), "end": line_dec_prefix.index("Decimal") + 7, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "sci-prefix-mismatch",
+                    "text": line_sci_prefix,
+                    "italic_spans": [
+                        {"start": line_sci_prefix.index("Decimal"), "end": line_sci_prefix.index("Decimal") + 7, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "short-op-mismatch",
+                    "text": line_short_op,
+                    "italic_spans": [
+                        {"start": line_short_op.index("Atg7"), "end": line_short_op.index("Atg7") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "signed-num-mismatch",
+                    "text": line_signed_num,
+                    "italic_spans": [
+                        {"start": line_signed_num.index("eya"), "end": line_signed_num.index("eya") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "sentence-period-valid",
+                    "text": line_sentence_period,
+                    "italic_spans": [
+                        {"start": line_sentence_period.index("BarH1"), "end": line_sentence_period.index("BarH1") + 5, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "leading-dot-mismatch",
+                    "text": line_leading_dot,
+                    "italic_spans": [
+                        {"start": line_leading_dot.index("Brm"), "end": line_leading_dot.index("Brm") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "tiny-op-mismatch",
+                    "text": line_tiny_op,
+                    "italic_spans": [
+                        {"start": line_tiny_op.index("CycE"), "end": line_tiny_op.index("CycE") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "signed-dot-mismatch",
+                    "text": line_signed_dot,
+                    "italic_spans": [
+                        {"start": line_signed_dot.index("E2f1"), "end": line_signed_dot.index("E2f1") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "lead-dot-neg-mismatch",
+                    "text": line_lead_dot_neg,
+                    "italic_spans": [
+                        {"start": line_lead_dot_neg.index("Gcm"), "end": line_lead_dot_neg.index("Gcm") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "lead-dot-int-mismatch",
+                    "text": line_lead_dot_int,
+                    "italic_spans": [
+                        {"start": line_lead_dot_int.index("Hh2"), "end": line_lead_dot_int.index("Hh2") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "mid-word-mismatch",
+                    "text": line_mid_word,
+                    "italic_spans": [
+                        {"start": line_mid_word.index("Mad"), "end": line_mid_word.index("Mad") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "mid-gene-mismatch",
+                    "text": line_mid_gene,
+                    "italic_spans": [
+                        {"start": line_mid_gene.index("CycE"), "end": line_mid_gene.index("CycE") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "lead-dot-sci-mismatch",
+                    "text": line_lead_dot_sci,
+                    "italic_spans": [
+                        {"start": line_lead_dot_sci.index("Nkd"), "end": line_lead_dot_sci.index("Nkd") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "exp-suffix-mismatch",
+                    "text": line_exp_suffix,
+                    "italic_spans": [
+                        {"start": line_exp_suffix.index("Otd"), "end": line_exp_suffix.index("Otd") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "short-mid-word-mismatch",
+                    "text": line_short_mid_word,
+                    "italic_spans": [
+                        {"start": line_short_mid_word.index("Pan"), "end": line_short_mid_word.index("Pan") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "short-mid-gene-mismatch",
+                    "text": line_short_mid_gene,
+                    "italic_spans": [
+                        {"start": line_short_mid_gene.index("Pax"), "end": line_short_mid_gene.index("Pax") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "marker-sign-mismatch",
+                    "text": line_marker_sign,
+                    "italic_spans": [
+                        {"start": line_marker_sign.index("Ptc"), "end": line_marker_sign.index("Ptc") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "genotype-sign-mismatch",
+                    "text": line_genotype_sign,
+                    "italic_spans": [
+                        {"start": line_genotype_sign.index("Rbf"), "end": line_genotype_sign.index("Rbf") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "short-marker-mismatch",
+                    "text": line_short_marker,
+                    "italic_spans": [
+                        {"start": 0, "end": 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "adj-marker-mismatch",
+                    "text": line_adj_marker,
+                    "italic_spans": [
+                        {"start": line_adj_marker.index("Smo"), "end": line_adj_marker.index("Smo") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "missing-neg-mismatch",
+                    "text": line_missing_neg,
+                    "italic_spans": [
+                        {"start": line_missing_neg.index("Tin"), "end": line_missing_neg.index("Tin") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "missing-plus-mismatch",
+                    "text": line_missing_plus,
+                    "italic_spans": [
+                        {"start": line_missing_plus.index("Tsh"), "end": line_missing_plus.index("Tsh") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "extra-plus-mismatch",
+                    "text": line_extra_plus,
+                    "italic_spans": [
+                        {"start": line_extra_plus.index("Ubx"), "end": line_extra_plus.index("Ubx") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "letter-marker-mismatch",
+                    "text": line_letter_marker,
+                    "italic_spans": [
+                        {"start": line_letter_marker.index("Wnt2"), "end": line_letter_marker.index("Wnt2") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "trailing-plus-mismatch",
+                    "text": line_trailing_plus,
+                    "italic_spans": [
+                        {"start": line_trailing_plus.index("CD20"), "end": line_trailing_plus.index("CD20") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "equiv-minus-valid",
+                    "text": line_equiv_minus,
+                    "italic_spans": [
+                        {"start": line_equiv_minus.index("Zfh1"), "end": line_equiv_minus.index("Zfh1") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "missing-minus-mismatch",
+                    "text": line_missing_minus,
+                    "italic_spans": [
+                        {"start": line_missing_minus.index("AbdA"), "end": line_missing_minus.index("AbdA") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "missing-ascii-minus-mismatch",
+                    "text": line_missing_ascii_minus,
+                    "italic_spans": [
+                        {"start": line_missing_ascii_minus.index("AbdB"), "end": line_missing_ascii_minus.index("AbdB") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "extra-ascii-minus-mismatch",
+                    "text": line_extra_ascii_minus,
+                    "italic_spans": [
+                        {"start": line_extra_ascii_minus.index("Antp"), "end": line_extra_ascii_minus.index("Antp") + 4, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "trail-ascii-neg-1",
+                    "text": line_trail_ascii_neg_1,
+                    "italic_spans": [
+                        {"start": line_trail_ascii_neg_1.index("Awh"), "end": line_trail_ascii_neg_1.index("Awh") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "trail-ascii-neg-2",
+                    "text": line_trail_ascii_neg_2,
+                    "italic_spans": [
+                        {"start": line_trail_ascii_neg_2.index("Bcd"), "end": line_trail_ascii_neg_2.index("Bcd") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "trailing-hyphen-mismatch",
+                    "text": line_trailing_hyphen,
+                    "italic_spans": [
+                        {"start": line_trailing_hyphen.index("GFP"), "end": line_trailing_hyphen.index("GFP") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+                {
+                    "native_id": "deferred-valid-ligature",
+                    "text": line_deferred_valid,
+                    "italic_spans": [
+                        {"start": line_deferred_valid.index("fkh"), "end": line_deferred_valid.index("fkh") + 3, "styles": ["AdvOT.I"]},
+                    ],
+                },
+            ],
+        }],
+    }
+    guard_native = _native(
+        "docling",
+        guard_art,
+        {
+            "schema_name": "DoclingDocument",
+            "body": {"children": [{"$ref": f"#/texts/{i}"} for i in range(39)]},
+            "texts": [
+                {"self_ref": "#/texts/0", "label": "title", "text": "Title", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/1", "label": "section_header", "text": "Results", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/2", "label": "text", "text": "We measured Atg5 expression at concentrations < 5 units.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/3", "label": "text", "text": "Assay results showed x < 7 and y > 3 in dpp mutants.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/4", "label": "text", "text": "Threshold tests had hh levels > 15 units and P < 1e5 in controls.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/5", "label": "text", "text": "Gene wg was expressed. Gene wg was expressed. Gene wg was expressed.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/6", "label": "text", "text": "Decimal readout showed x > 1.5 units and P < 1e-5 in en larvae.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/7", "label": "text", "text": "Atg7 levels < 15 units.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/8", "label": "text", "text": "A shift of \u22125 mV altered eya expression.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/9", "label": "text", "text": "BarH1 was measured in group 1. 5 samples were tested.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/10", "label": "text", "text": "Brm was expressed at levels > 5 units.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/11", "label": "text", "text": "We measured CycE < 25 nM in controls.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/12", "label": "text", "text": "E2f1 expression changed when x > .5 units.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/13", "label": "text", "text": "A shift of \u2212.5 mV altered Gcm expression.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/14", "label": "text", "text": "A shift of 1.5 mV altered Hh2 expression.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/15", "label": "text", "text": "Untreated cells showed Mad induction.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/16", "label": "text", "text": "We measured MyCycE > 15 nM in controls.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/17", "label": "text", "text": "A dose of 1.5e-3 M induced Nkd expression.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/18", "label": "text", "text": "A dose of 1e\u22125 M induced Otd expression.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/19", "label": "text", "text": "Untreated Pan cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/20", "label": "text", "text": "MyPax > 15 nM.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/21", "label": "text", "text": "Ptc expression in CD4\u2212 cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/22", "label": "text", "text": "We observed loss of Rbf in \u2212/\u2212 controls.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/23", "label": "text", "text": "CD3\u2212", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/24", "label": "text", "text": "Smo expression in CD4+CD8+ cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/25", "label": "text", "text": "Tin was measured at 5 mV.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/26", "label": "text", "text": "Tsh expression in CD8 cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/27", "label": "text", "text": "Ubx expression in CD19+ cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/28", "label": "text", "text": "Wnt2 expression in GFP+CD8+ cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/29", "label": "text", "text": "We measured expression of CD20+.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/30", "label": "text", "text": "Zfh1 expression in GFP-CD8+ cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/31", "label": "text", "text": "AbdA expression in GFPCD8+ cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/32", "label": "text", "text": "AbdB expression in GFPCD8+ cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/33", "label": "text", "text": "Antp expression in GFP-CD8+ cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/34", "label": "text", "text": "Awh expression in GFPCD8- cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/35", "label": "text", "text": "Bcd expression in GFP-CD8- cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/36", "label": "text", "text": "We measured expression of GFP-CD8+ cells.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/37", "label": "text", "text": "A shift of \u22125 mV altered fkh expression in flies.", "prov": [{"page_no": 1}]},
+                {"self_ref": "#/texts/38", "label": "text", "text": "A shift of 5 mV altered fkh expression in fl ies.", "prov": [{"page_no": 1}]},
+            ],
+        },
+        guard_style,
+    )
+    guard_skeleton = build_document_skeleton(guard_art, guard_native)
+    assert guard_skeleton.mapped_native_style_emphasis_count == 3
+    assert {0, 1, 2, 4, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 31, 32, 33, 34, 35, 36} <= guard_skeleton.rejected_native_style_orders
+    guard_rendered, _ga, _ge = project_native_emphasis(
+        guard_text,
+        _audit(guard_art),
+        {"docling": guard_skeleton},
+        {"docling": guard_art},
+    )
+    assert "*Atg5*" not in guard_rendered
+    assert "*dpp*" not in guard_rendered
+    assert "*hh*" not in guard_rendered
+    assert "*wg*" not in guard_rendered
+    assert "*Decimal*" not in guard_rendered
+    assert "*Atg7*" not in guard_rendered
+    assert "*eya*" not in guard_rendered
+    assert "*BarH1* was measured in group 1. 5 samples were tested." in guard_rendered
+    assert "*Brm*" not in guard_rendered
+    assert "*CycE*" not in guard_rendered
+    assert "*E2f1*" not in guard_rendered
+    assert "*Gcm*" not in guard_rendered
+    assert "*Hh2*" not in guard_rendered
+    assert "*Mad*" not in guard_rendered
+    assert "*MyCycE*" not in guard_rendered
+    assert "*Nkd*" not in guard_rendered
+    assert "*Otd*" not in guard_rendered
+    assert "*Pan*" not in guard_rendered
+    assert "*Pax*" not in guard_rendered
+    assert "*MyPax*" not in guard_rendered
+    assert "*Ptc*" not in guard_rendered
+    assert "*Rbf*" not in guard_rendered
+    assert "*CD3*" not in guard_rendered
+    assert "*Smo*" not in guard_rendered
+    assert "*Tin*" not in guard_rendered
+    assert "*Tsh*" not in guard_rendered
+    assert "*Ubx*" not in guard_rendered
+    assert "*Wnt2*" not in guard_rendered
+    assert "*CD20*" not in guard_rendered
+    assert "*Zfh1* expression in GFP-CD8+ cells." in guard_rendered
+    assert "*AbdA*" not in guard_rendered
+    assert "*AbdB*" not in guard_rendered
+    assert "*Antp*" not in guard_rendered
+    assert "*Awh*" not in guard_rendered
+    assert "*Bcd*" not in guard_rendered
+    assert "*GFP*-CD8+" not in guard_rendered
+    assert "A shift of \u22125 mV altered fkh expression in flies." in guard_rendered
+    assert "A shift of 5 mV altered *fkh* expression in fl ies." in guard_rendered
+
+
 def test_prev_hyphenated_continuation_line_and_grobid_multipage_front_hints():
     # GROBID TEI with italic title, italic abstract, and multi-page coords.
     grobid_md = (
