@@ -141,6 +141,7 @@ sudo chown pdfx-api:pdfx /var/lib/pdfx/scratch
 sudo chmod 0770 /var/lib/pdfx/scratch
 
 sudo systemctl daemon-reload
+sudo systemctl disable dlami-nvme.service 2>/dev/null || true
 sudo systemctl enable pdfx-nvme.service pdfx-imds-block.service pdfx-env.service pdfx-worker.service pdfx-api.service
 
 echo "==> [8/8] Clean build caches to keep AMI lean"

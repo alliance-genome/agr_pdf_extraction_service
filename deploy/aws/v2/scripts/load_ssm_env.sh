@@ -75,6 +75,6 @@ SENTRY_ENVIRONMENT=${SENTRY_ENVIRONMENT:-prod}
 SENTRY_ALLOW_INSECURE_DSN=${SENTRY_ALLOW_INSECURE_DSN:-true}
 EOF
 
-chown pdfx-api:pdfx-api "${TMP_FILE}"
+chown pdfx-api:pdfx "${TMP_FILE}"
 chmod 0600 "${TMP_FILE}"
 mv -f "${TMP_FILE}" "${OUT_FILE}"

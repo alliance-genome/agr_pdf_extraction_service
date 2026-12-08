@@ -56,6 +56,11 @@ source "amazon-ebs" "pdfx_v2" {
   ssh_username                = "ubuntu"
   imds_support                = "v2.0"
 
+  aws_polling {
+    delay_seconds = 30
+    max_attempts  = 180
+  }
+
   launch_block_device_mappings {
     device_name           = "/dev/sda1"
     volume_size           = 80

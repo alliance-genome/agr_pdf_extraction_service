@@ -53,6 +53,16 @@ Parameters:
     Default: sg-077fe44e16a8908ec
     Description: Existing pdfx-rds-sg security group (receives additive 5432 ingress from pdfx-v2-host-sg).
 
+  SsmEndpointSecurityGroupId:
+    Type: String
+    Default: sg-07820747c297372d8
+    Description: Optional VPC Interface Endpoint SG for ssm/ssmmessages/ec2messages (receives additive 443 ingress).
+
+  SecretsManagerEndpointSecurityGroupId:
+    Type: String
+    Default: sg-0ae24a556e9f16f89
+    Description: Optional VPC Interface Endpoint SG for secretsmanager (receives additive 443 ingress).
+
   SentryIngestionSecurityGroupId:
     Type: String
     Default: ""
@@ -126,6 +136,8 @@ Parameters:
 Conditions:
   HasSentrySecret: !Not [!Equals [!Ref SentryRuntimeSecretArn, ""]]
   HasSentryIngestionSg: !Not [!Equals [!Ref SentryIngestionSecurityGroupId, ""]]
+  HasSsmEndpointSg: !Not [!Equals [!Ref SsmEndpointSecurityGroupId, ""]]
+  HasSecretsManagerEndpointSg: !Not [!Equals [!Ref SecretsManagerEndpointSecurityGroupId, ""]]
   HasAlertTopic: !Not [!Equals [!Ref AlertTopicArn, ""]]
 
 Resources:
@@ -160,6 +172,17 @@ Resources:
         - Key: Ticket
           Value: !Ref TicketTag
 
+  # Explicit additive egress on shared ALB SG strictly to pdfx-v2-host-sg:8080
+  AlbEgressToV2Host:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 8080
+      ToPort: 8080
+      DestinationSecurityGroupId: !Ref HostSecurityGroup
+      Description: Allow shared agr-services ALB to reach dedicated pdfx-v2-host-sg on port 8080
+
   # Explicit additive RDS ingress from pdfx-v2-host-sg (never attach wide-open default/VPN SG!)
   RdsIngressFromV2Host:
     Type: AWS::EC2::SecurityGroupIngress
@@ -181,6 +204,28 @@ Resources:
       ToPort: 9000
       SourceSecurityGroupId: !Ref HostSecurityGroup
       Description: Allow private Sentry SDK ingestion from dedicated pdfx-v2-host-sg
+
+  SsmEndpointIngressFromV2Host:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasSsmEndpointSg
+    Properties:
+      GroupId: !Ref SsmEndpointSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref HostSecurityGroup
+      Description: Allow private SSM/ssmmessages/ec2messages VPC endpoint access from pdfx-v2-host-sg
+
+  SecretsManagerEndpointIngressFromV2Host:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasSecretsManagerEndpointSg
+    Properties:
+      GroupId: !Ref SecretsManagerEndpointSecurityGroupId
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref HostSecurityGroup
+      Description: Allow private Secrets Manager VPC endpoint access from pdfx-v2-host-sg
 
   # --- Least-Privilege IAM Role (NO /pdfx/* wildcard, NO OpenAI key, NO DB migrate role) ---
   HostRole:
@@ -428,6 +473,7 @@ Resources:
           Fn::Base64: !Sub |
             #!/usr/bin/env bash
             set -euo pipefail
+            sed -i 's/chown pdfx-api:pdfx-api/chown pdfx-api:pdfx/' /opt/pdfx/bin/load_ssm_env.sh || true
             mkdir -p /etc/systemd/system/pdfx-env.service.d
             cat > /etc/systemd/system/pdfx-env.service.d/override.conf <<'EOF'
             [Service]
