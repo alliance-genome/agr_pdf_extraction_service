@@ -47,13 +47,14 @@ data "amazon-ami" "dlami_ubuntu_gpu" {
 }
 
 source "amazon-ebs" "pdfx_v2" {
-  ami_name      = "pdfx-v2-docling-${var.git_sha}-{{timestamp}}"
-  region        = var.aws_region
-  instance_type = var.instance_type
-  source_ami    = data.amazon-ami.dlami_ubuntu_gpu.id
-  subnet_id     = var.subnet_id != "" ? var.subnet_id : null
-  ssh_username  = "ubuntu"
-  imds_support  = "v2.0"
+  ami_name                    = "pdfx-v2-docling-${var.git_sha}-{{timestamp}}"
+  region                      = var.aws_region
+  instance_type               = var.instance_type
+  source_ami                  = data.amazon-ami.dlami_ubuntu_gpu.id
+  subnet_id                   = var.subnet_id != "" ? var.subnet_id : null
+  associate_public_ip_address = true
+  ssh_username                = "ubuntu"
+  imds_support                = "v2.0"
 
   launch_block_device_mappings {
     device_name           = "/dev/sda1"

@@ -9,7 +9,7 @@ PDFIUM_RELEASE_TAG="${PDFIUM_RELEASE_TAG:-chromium/6462}"
 echo "==> [1/8] System packages and users"
 sudo apt-get update -qq
 sudo apt-get install -y -qq --no-install-recommends \
-  build-essential pkg-config libssl-dev curl unzip ca-certificates iptables jq python3-venv python3-pip
+  build-essential cmake pkg-config libssl-dev curl unzip ca-certificates iptables jq python3-venv python3-pip
 
 if ! command -v aws >/dev/null 2>&1; then
   echo "Installing AWS CLI v2..."
@@ -59,17 +59,20 @@ sudo install -m 0644 "${SRC}/test-sample.pdf" /opt/pdfx/fixtures/test-sample.pdf
 sudo install -m 0644 "${SRC}/test-scan.pdf" /opt/pdfx/fixtures/test-scan.pdf
 
 sudo python3 -m venv /opt/pdfx/venv
-sudo /opt/pdfx/venv/bin/pip install --no-cache-dir --upgrade pip
-sudo /opt/pdfx/venv/bin/pip install --no-cache-dir \
+curl -LsSf https://astral.sh/uv/install.sh | sh
+UV_BIN="${HOME}/.local/bin/uv"
+sudo "${UV_BIN}" pip install --python /opt/pdfx/venv/bin/python --no-cache \
   --index-url https://download.pytorch.org/whl/cu124 \
   torch torchvision
 TORCH_PIN="$(/opt/pdfx/venv/bin/python -c "import torch, torchvision; print(f'torch=={torch.__version__}\ntorchvision=={torchvision.__version__}')")"
 printf '%s\n' "${TORCH_PIN}" > /tmp/pdfx-torch-constraints.txt
-sudo /opt/pdfx/venv/bin/pip install --no-cache-dir \
+sudo "${UV_BIN}" pip install --python /opt/pdfx/venv/bin/python --no-cache \
   --extra-index-url https://download.pytorch.org/whl/cu124 \
+  --index-strategy unsafe-best-match \
   -c /tmp/pdfx-torch-constraints.txt \
   -r /opt/pdfx/worker-v2/requirements.txt
 rm -f /tmp/pdfx-torch-constraints.txt
+rm -rf "${HOME}/.local/bin/uv" "${HOME}/.local/bin/uvx" "${HOME}/.cache/uv"
 
 echo "==> [6/8] Pre-download & verify Docling ACCURATE + RapidOCR GPU models"
 sudo env \
