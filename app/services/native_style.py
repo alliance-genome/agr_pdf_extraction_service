@@ -16,7 +16,13 @@ from typing import Iterable
 NATIVE_STYLE_SCHEMA = "pdfx-native-style"
 NATIVE_STYLE_CONTRACT_VERSION = "native-style-v1"
 NATIVE_STYLE_MEDIA_TYPE = "application/vnd.alliance.pdfx-native-style+json"
+_CAMEL_BOUNDARY_1 = re.compile(r"([a-z])([A-Z])")
+_CAMEL_BOUNDARY_2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _FONT_STYLE_TOKEN = re.compile(r"[a-z]+")
+_DELIMITED_ITALIC_SUFFIX = re.compile(r"\.(?:bi|i)(?:$|\+)", re.IGNORECASE)
+_EXPLICIT_ITALIC_TOKENS = frozenset(
+    {"it", "ita", "ital", "italic", "italics", "oblique", "kursiv"}
+)
 
 
 def _json_bytes(value: object) -> bytes:
@@ -46,23 +52,60 @@ def unavailable_native_style_bytes(source: str, reason: str) -> bytes:
     )
 
 
+_STYLE_SEGMENT_DELIMITER = re.compile(r"[-,_]")
+_OLD_ITALIC_SCRIPT_RE = re.compile(r"\bold\s+italic\b", re.IGNORECASE)
+
+
 def font_name_is_explicit_italic(font_name: str) -> bool:
     """Recognize explicit PostScript-style italic/oblique name components.
 
-    This intentionally does not infer style from font family, slant geometry, or
-    publication-specific names. Missing/unknown metadata makes no claim.
+    When a PostScript style delimiter (``-``, ``,``, or ``_``) is present, only
+    the style component(s) after the family name are inspected so script names
+    like ``NotoSansOldItalic-Regular`` are not misclassified. Splits CamelCase
+    boundaries for compound styles (e.g. ``BoldItalic``, ``SemiBoldIt``,
+    ``BoldOblique``), excludes the ``Old Italic`` script family name (both
+    spaced and CamelCase), and recognizes delimited publisher ``.I`` / ``.BI``
+    suffixes (e.g. ``AdvOTce3d9a73.I``).
     """
 
     name = font_name.strip().lstrip("/")
+    if not name:
+        return False
     if "+" in name:
         prefix, remainder = name.split("+", 1)
         if len(prefix) == 6 and prefix.isalpha():
             name = remainder
-    tokens = _FONT_STYLE_TOKEN.findall(name.casefold())
+    if _DELIMITED_ITALIC_SUFFIX.search(name):
+        return True
+    if _STYLE_SEGMENT_DELIMITER.search(name):
+        family_part, style_part = _STYLE_SEGMENT_DELIMITER.split(name, 1)
+        style_split = _CAMEL_BOUNDARY_2.sub(r"\1 \2", style_part)
+        style_split = _CAMEL_BOUNDARY_1.sub(r"\1 \2", style_split)
+        style_split = _OLD_ITALIC_SCRIPT_RE.sub(" ", style_split)
+        style_tokens = _FONT_STYLE_TOKEN.findall(style_split.casefold())
+        if any(
+            token in _EXPLICIT_ITALIC_TOKENS
+            or "italic" in token
+            or "oblique" in token
+            for token in style_tokens
+        ):
+            return True
+        family_split = _CAMEL_BOUNDARY_2.sub(r"\1 \2", family_part)
+        family_split = _CAMEL_BOUNDARY_1.sub(r"\1 \2", family_split)
+        family_split = _OLD_ITALIC_SCRIPT_RE.sub(" ", family_split)
+        family_tokens = _FONT_STYLE_TOKEN.findall(family_split.casefold())
+        return any(
+            "italic" in token or "oblique" in token
+            for token in family_tokens
+        )
+    split_name = _CAMEL_BOUNDARY_2.sub(r"\1 \2", name)
+    split_name = _CAMEL_BOUNDARY_1.sub(r"\1 \2", split_name)
+    split_name = _OLD_ITALIC_SCRIPT_RE.sub(" ", split_name)
+    tokens = _FONT_STYLE_TOKEN.findall(split_name.casefold())
     return any(
-        token in {"it", "ita", "italic", "italics", "oblique", "kursiv"}
-        or token.startswith("italic")
-        or token.startswith("oblique")
+        token in _EXPLICIT_ITALIC_TOKENS
+        or "italic" in token
+        or "oblique" in token
         for token in tokens
     )
 
@@ -98,6 +141,106 @@ def _cell_separator(previous: _Cell, current: _Cell) -> str:
     return "" if current.left - previous.right <= average_height * 0.12 else " "
 
 
+_SPAN_SEPARATING_PUNCTUATION = (",", ";")
+_SPAN_EDGE_TRIM_CHARS = ",;/ \t"
+
+
+def _is_wholly_enclosed(segment: str, open_br: str, close_br: str) -> bool:
+    if len(segment) < 2 or segment[0] != open_br or segment[-1] != close_br:
+        return False
+    depth = 0
+    for idx, ch in enumerate(segment):
+        if ch == open_br:
+            depth += 1
+        elif ch == close_br:
+            depth -= 1
+            if depth == 0:
+                return idx == len(segment) - 1
+    return False
+
+
+def _split_and_trim_italic_span(
+    text: str,
+    start: int,
+    end: int,
+    styles: list[str],
+) -> list[dict]:
+    """Split italic spans across comma/semicolon/alnum-slash separators and trim unmatched brackets."""
+
+    def trim_bounds(s: int, e: int) -> tuple[int, int]:
+        changed = True
+        while changed and s < e:
+            changed = False
+            while s < e and text[s] in _SPAN_EDGE_TRIM_CHARS:
+                s += 1
+                changed = True
+            while e > s and text[e - 1] in _SPAN_EDGE_TRIM_CHARS:
+                e -= 1
+                changed = True
+            if s >= e:
+                break
+            segment = text[s:e]
+            # Trim unmatched or wholly enclosing outer brackets while keeping
+            # balanced Drosophila symbols like E(spl), Su(H), Df(2L), w[1118].
+            for open_br, close_br in (("(", ")"), ("[", "]")):
+                if s < e and text[s] == close_br:
+                    s += 1
+                    changed = True
+                    break
+                if s < e and text[e - 1] == open_br:
+                    e -= 1
+                    changed = True
+                    break
+                open_cnt = segment.count(open_br)
+                close_cnt = segment.count(close_br)
+                if s < e and text[s] == open_br and open_cnt > close_cnt:
+                    s += 1
+                    changed = True
+                    break
+                if s < e and text[e - 1] == close_br and close_cnt > open_cnt:
+                    e -= 1
+                    changed = True
+                    break
+                if _is_wholly_enclosed(segment, open_br, close_br):
+                    s += 1
+                    e -= 1
+                    changed = True
+                    break
+        return s, e
+
+    # Step 1: split at commas and semicolons first so unrelated list items
+    # (e.g. "(GstE7,+/−,AOX2)") never influence local slash classification.
+    list_cuts = [start]
+    for idx in range(start, end):
+        if text[idx] in (",", ";"):
+            list_cuts.append(idx)
+            list_cuts.append(idx + 1)
+    list_cuts.append(end)
+
+    # Step 2: within each list segment, split on "/" only when local operands
+    # on both sides contain alphanumeric characters (keeping "+/−" intact).
+    final_segments: list[tuple[int, int]] = []
+    for seg_start, seg_end in zip(list_cuts[0::2], list_cuts[1::2]):
+        slash_cuts = [seg_start]
+        for idx in range(seg_start, seg_end):
+            if text[idx] == "/":
+                left_has_alnum = any(c.isalnum() for c in text[seg_start:idx])
+                right_has_alnum = any(c.isalnum() for c in text[idx + 1 : seg_end])
+                if left_has_alnum and right_has_alnum:
+                    slash_cuts.append(idx)
+                    slash_cuts.append(idx + 1)
+        slash_cuts.append(seg_end)
+        for sub_start, sub_end in zip(slash_cuts[0::2], slash_cuts[1::2]):
+            final_segments.append((sub_start, sub_end))
+
+    out: list[dict] = []
+    for seg_start, seg_end in final_segments:
+        s, e = trim_bounds(seg_start, seg_end)
+        if e > s and any(not ch.isspace() for ch in text[s:e]):
+            out.append({"start": s, "end": e, "styles": styles})
+    return out
+
+
 def _line_record(
     *,
     native_id: str,
@@ -114,15 +257,9 @@ def _line_record(
     def length() -> int:
         return sum(len(part) for part in parts)
 
-    for index, cell in enumerate(cells):
-        cell_is_italic = cell.italic or (
-            cell.text.isspace()
-            and index > 0
-            and index + 1 < len(cells)
-            and cells[index - 1].italic
-            and cells[index + 1].italic
-        )
-        if not cell_is_italic and active_start is not None:
+    def flush_active() -> None:
+        nonlocal active_start, active_styles
+        if active_start is not None:
             spans.append(
                 {
                     "start": active_start,
@@ -132,6 +269,37 @@ def _line_record(
             )
             active_start = None
             active_styles = []
+
+    for index, cell in enumerate(cells):
+        prev_breaks_list = (
+            index > 0
+            and cells[index - 1].text.rstrip().endswith(_SPAN_SEPARATING_PUNCTUATION)
+        )
+        next_breaks_list = (
+            index + 1 < len(cells)
+            and cells[index + 1].text.lstrip().startswith(_SPAN_SEPARATING_PUNCTUATION)
+        )
+        cell_is_italic = cell.italic or (
+            cell.text.isspace()
+            and index > 0
+            and index + 1 < len(cells)
+            and cells[index - 1].italic
+            and cells[index + 1].italic
+            and not prev_breaks_list
+            and not next_breaks_list
+        )
+        if not cell_is_italic:
+            flush_active()
+        elif (
+            active_start is not None
+            and index > 0
+            and not cell.text.isspace()
+            and (
+                prev_breaks_list
+                or cell.text.lstrip().startswith(_SPAN_SEPARATING_PUNCTUATION)
+            )
+        ):
+            flush_active()
         if index:
             separator = _cell_separator(cells[index - 1], cell)
             parts.append(separator)
@@ -141,20 +309,19 @@ def _line_record(
         parts.append(cell.text)
         if cell_is_italic and cell.style:
             active_styles.append(cell.style)
-    if active_start is not None:
-        spans.append(
-            {
-                "start": active_start,
-                "end": length(),
-                "styles": sorted(set(active_styles)),
-            }
-        )
+    flush_active()
     text = "".join(parts)
-    spans = [span for span in spans if span["end"] > span["start"]]
+    trimmed_spans: list[dict] = []
+    for span in spans:
+        trimmed_spans.extend(
+            _split_and_trim_italic_span(
+                text, span["start"], span["end"], span["styles"]
+            )
+        )
     return {
         "native_id": native_id,
         "text": text,
-        "italic_spans": spans,
+        "italic_spans": trimmed_spans,
     }
 
 
@@ -248,8 +415,24 @@ def _alto_native_style_source(source) -> bytes:
             style_id = node.attrib.get("ID")
             if style_id:
                 style_value = node.attrib.get("FONTSTYLE", "")
+                font_family = node.attrib.get("FONTFAMILY", "")
                 style_tokens = set(style_value.casefold().split())
-                styles[style_id] = ("italics" in style_tokens, style_value)
+                style_is_italic = (
+                    "italics" in style_tokens or "italic" in style_tokens
+                )
+                family_is_italic = font_name_is_explicit_italic(font_family)
+                is_italic = style_is_italic or family_is_italic
+                if style_is_italic:
+                    recorded_style = style_value
+                elif family_is_italic:
+                    recorded_style = (
+                        f"{style_value} {font_family}".strip()
+                        if style_value
+                        else font_family
+                    )
+                else:
+                    recorded_style = style_value or font_family
+                styles[style_id] = (is_italic, recorded_style)
             node.clear()
             continue
         if local == "TextLine" and current_lines is not None:

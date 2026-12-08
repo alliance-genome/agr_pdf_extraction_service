@@ -1302,6 +1302,7 @@ def _finalize_sources(
                     expected_source_page_map_sha256=(
                         runtime_source_page_map_sha256
                     ),
+                    skeletons=runtime_skeletons,
                 )
                 audit_cache_path = possible_audit
                 cache_is_valid = True

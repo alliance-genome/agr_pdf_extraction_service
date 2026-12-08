@@ -9,7 +9,7 @@ import re
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from typing import Literal, Mapping, TYPE_CHECKING
+from typing import Literal, Mapping, Sequence, TYPE_CHECKING
 
 from config import Config
 from app.services.abc_markdown_policy import abc_markdown_report
@@ -457,6 +457,249 @@ def _model_call_count(usage: Mapping) -> int:
         and not isinstance(entry.get("calls", 0), bool)
         and entry.get("calls", 0) >= 0
     )
+
+
+_ROLE_SLOT_PERMUTATION_OPERATIONS = frozenset(
+    {
+        "alliance_title_role_order",
+        "alliance_role_container_order",
+        "alliance_figure_legend_role_order",
+        "alliance_bibliography_role_order",
+    }
+)
+_ROLE_SLOT_HEADING_TRANSFORMATIONS = frozenset(
+    {
+        "alliance_figure_legend_heading_insert",
+        "alliance_figure_legend_heading_boundary",
+        "alliance_figure_label_heading",
+        "alliance_figure_label_caption_boundary",
+        "alliance_bibliography_heading_insert",
+        "alliance_bibliography_heading_boundary",
+    }
+)
+
+
+def _source_audit_adjacencies(
+    audit: Sequence[Mapping],
+) -> frozenset[tuple[tuple[object, object, object], tuple[object, object, object]]]:
+    """Return ordered adjacent transitions between consecutive source-backed spans."""
+
+    adjacencies: set[
+        tuple[tuple[object, object, object], tuple[object, object, object]]
+    ] = set()
+    previous_source: Mapping | None = None
+    for entry in audit:
+        if entry.get("source") == "deterministic_markup":
+            continue
+        if previous_source is not None:
+            adjacencies.add(
+                (
+                    (
+                        previous_source.get("source"),
+                        previous_source.get("artifact_digest"),
+                        previous_source.get("source_byte_end"),
+                    ),
+                    (
+                        entry.get("source"),
+                        entry.get("artifact_digest"),
+                        entry.get("source_byte_start"),
+                    ),
+                )
+            )
+        previous_source = entry
+    return frozenset(adjacencies)
+
+
+def _source_intervals_for_output_range(
+    byte_range: Sequence[int],
+    audit: Sequence[Mapping],
+) -> list[tuple[object, object, int, int, int, int]]:
+    """Project an output byte range back onto exact source byte intervals.
+
+    Each returned tuple is ``(source, artifact_digest, src_start, src_end,
+    entry_out_start, entry_out_end)`` so callers can distinguish overlapping
+    shingle windows over the same emitted audit entry from genuine re-emission
+    of source bytes at different output offsets.
+    """
+
+    if len(byte_range) != 2:
+        return []
+    range_start, range_end = byte_range
+    intervals: list[tuple[object, object, int, int, int, int]] = []
+    for entry in audit:
+        entry_start = entry.get("output_byte_start")
+        entry_end = entry.get("output_byte_end")
+        if (
+            not isinstance(entry_start, int)
+            or not isinstance(entry_end, int)
+            or entry_end <= range_start
+        ):
+            continue
+        if entry_start >= range_end:
+            break
+        if entry.get("source") == "deterministic_markup":
+            continue
+        src_start = entry.get("source_byte_start")
+        src_end = entry.get("source_byte_end")
+        if not isinstance(src_start, int) or not isinstance(src_end, int):
+            continue
+        overlap_start = max(range_start, entry_start)
+        overlap_end = min(range_end, entry_end)
+        if overlap_end <= overlap_start:
+            continue
+        clipped_start = src_start + (overlap_start - entry_start)
+        clipped_end = min(src_end, src_start + (overlap_end - entry_start))
+        if clipped_end > clipped_start:
+            intervals.append(
+                (
+                    entry.get("source"),
+                    entry.get("artifact_digest"),
+                    clipped_start,
+                    clipped_end,
+                    entry_start,
+                    entry_end,
+                )
+            )
+    return intervals
+
+
+def _ranges_share_source_bytes(
+    ranges: Sequence[Sequence[int]],
+    audit: Sequence[Mapping],
+) -> bool:
+    """Return True if any two output ranges re-emit source bytes at distinct output offsets."""
+
+    per_range = [
+        _source_intervals_for_output_range(byte_range, audit)
+        for byte_range in ranges
+    ]
+    for left_index, left_intervals in enumerate(per_range):
+        for right_intervals in per_range[left_index + 1 :]:
+            for l_src, l_dig, l_start, l_end, l_out_start, l_out_end in left_intervals:
+                for r_src, r_dig, r_start, r_end, r_out_start, r_out_end in right_intervals:
+                    if (
+                        l_src == r_src
+                        and l_dig == r_dig
+                        and (l_out_start, l_out_end) != (r_out_start, r_out_end)
+                        and l_start < r_end
+                        and r_start < l_end
+                    ):
+                        return True
+    return False
+
+
+def _range_crosses_relocation_seam(
+    byte_range: Sequence[int],
+    audit: Sequence[Mapping],
+    pre_role_adjacencies: frozenset[
+        tuple[tuple[object, object, object], tuple[object, object, object]]
+    ]
+    | None = None,
+) -> bool:
+    """Return True only when audit entries prove a role-slot seam inside the range."""
+
+    if len(byte_range) != 2:
+        return False
+    range_start, range_end = byte_range
+    previous_source: Mapping | None = None
+    for entry in audit:
+        entry_start = entry.get("output_byte_start")
+        entry_end = entry.get("output_byte_end")
+        if (
+            not isinstance(entry_start, int)
+            or not isinstance(entry_end, int)
+            or entry_end <= range_start
+        ):
+            continue
+        if entry_start >= range_end:
+            break
+        if entry.get("source") == "deterministic_markup":
+            if entry.get("transformation") in _ROLE_SLOT_HEADING_TRANSFORMATIONS:
+                return True
+            continue
+        if previous_source is not None:
+            is_source_contiguous = (
+                previous_source.get("source") == entry.get("source")
+                and previous_source.get("artifact_digest")
+                == entry.get("artifact_digest")
+                and previous_source.get("source_byte_end")
+                == entry.get("source_byte_start")
+            )
+            if not is_source_contiguous:
+                transition = (
+                    (
+                        previous_source.get("source"),
+                        previous_source.get("artifact_digest"),
+                        previous_source.get("source_byte_end"),
+                    ),
+                    (
+                        entry.get("source"),
+                        entry.get("artifact_digest"),
+                        entry.get("source_byte_start"),
+                    ),
+                )
+                if pre_role_adjacencies is not None:
+                    if transition not in pre_role_adjacencies:
+                        return True
+                elif (
+                    previous_source.get("source") == entry.get("source")
+                    and previous_source.get("artifact_digest")
+                    == entry.get("artifact_digest")
+                ):
+                    return True
+        previous_source = entry
+    return False
+
+
+def _filter_role_relocation_boundary_repetitions(
+    diagnostics: list[dict],
+    audit: Sequence[Mapping],
+    transformations: Sequence[Mapping],
+    *,
+    assembly_had_repetition: bool = False,
+    pre_role_adjacencies: frozenset[
+        tuple[tuple[object, object, object], tuple[object, object, object]]
+    ]
+    | None = None,
+) -> list[dict]:
+    """Discount only cross-boundary shingles created by verified role-slot relocations.
+
+    Assembly-time repetition checks still enforce full cross-paragraph shingle
+    detection before role slots reorder figure legends, containers, or
+    references.  Paragraph-fingerprint diagnostics and any shingle whose
+    occurrences re-emit overlapping source bytes are never discounted.
+    """
+
+    if not diagnostics or assembly_had_repetition:
+        return diagnostics
+    has_role_relocation = any(
+        event.get("operation") in _ROLE_SLOT_PERMUTATION_OPERATIONS
+        for event in transformations
+    )
+    if not has_role_relocation:
+        return diagnostics
+    retained: list[dict] = []
+    for diagnostic in diagnostics:
+        if diagnostic.get("kind") != "long_token_shingle":
+            retained.append(diagnostic)
+            continue
+        ranges = diagnostic.get("output_byte_ranges")
+        max_source_count = diagnostic.get("max_source_count")
+        if not isinstance(ranges, list) or not ranges or not isinstance(max_source_count, int):
+            retained.append(diagnostic)
+            continue
+        if _ranges_share_source_bytes(ranges, audit):
+            retained.append(diagnostic)
+            continue
+        non_seam_count = sum(
+            not _range_crosses_relocation_seam(
+                byte_range, audit, pre_role_adjacencies
+            )
+            for byte_range in ranges
+        )
+        if non_seam_count > 1 and non_seam_count > max_source_count:
+            retained.append(diagnostic)
+    return retained
 
 
 def _prebuilt_skeleton_matches(
@@ -1356,6 +1599,7 @@ def merge_source_artifacts(
     audit = result_audit(result)
     merged_text = result.document.text
     skeleton_render_warnings = []
+    pre_role_source_adjacencies = None
     try:
         merged_text, audit, skeleton_transformations = render_document_skeleton(
             merged_text,
@@ -1363,6 +1607,7 @@ def merge_source_artifacts(
             selected_skeleton,
             decision_trace=result.decision_trace,
         )
+        pre_role_source_adjacencies = _source_audit_adjacencies(audit)
         merged_text, audit, role_transformations = render_document_role_slots(
             merged_text,
             audit,
@@ -1395,6 +1640,7 @@ def merge_source_artifacts(
     except StageControlError:
         raise
     except Exception as exc:
+        pre_role_source_adjacencies = None
         result = merge_with_baseline_failsafe(
             baseline,
             {baseline.artifact.source: baseline.artifact},
@@ -1445,9 +1691,15 @@ def merge_source_artifacts(
             f"native_emphasis_projection_declined:{type(exc).__name__}"
         )
 
-    postprocess_repetition = repetition_diagnostics_metric(
-        merged_text,
-        tuple(artifacts[source] for source in sorted(artifacts)),
+    postprocess_repetition = _filter_role_relocation_boundary_repetitions(
+        repetition_diagnostics_metric(
+            merged_text,
+            tuple(artifacts[source] for source in sorted(artifacts)),
+        ),
+        audit,
+        skeleton_transformations,
+        assembly_had_repetition=bool(result.document.repetition_diagnostics),
+        pre_role_adjacencies=pre_role_source_adjacencies,
     )
     if postprocess_repetition:
         rejected_result = result
@@ -1662,9 +1914,15 @@ def merge_source_artifacts(
         result.document.baseline_source,
         completion_evidence,
     )
-    repetition_diagnostics = repetition_diagnostics_metric(
-        merged_text,
-        tuple(artifacts[source] for source in sorted(artifacts)),
+    repetition_diagnostics = _filter_role_relocation_boundary_repetitions(
+        repetition_diagnostics_metric(
+            merged_text,
+            tuple(artifacts[source] for source in sorted(artifacts)),
+        ),
+        audit,
+        skeleton_transformations,
+        assembly_had_repetition=bool(result.document.repetition_diagnostics),
+        pre_role_adjacencies=pre_role_source_adjacencies,
     )
     final_safety_reasons = final_document_safety_reasons(merged_text)
     qualification_outcome, qualification_reasons = _qualification(

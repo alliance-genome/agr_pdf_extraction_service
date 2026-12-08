@@ -22,7 +22,7 @@ class Config:
 
     # ---- Cache versioning ----------------------------------------------------
     # Bump this when extractor config changes to invalidate old cached outputs.
-    EXTRACTION_CONFIG_VERSION = os.environ.get("EXTRACTION_CONFIG_VERSION", "7")
+    EXTRACTION_CONFIG_VERSION = os.environ.get("EXTRACTION_CONFIG_VERSION", "8")
     MERGE_CONTRACT_ID = "pdfx-native-skeleton-primary-page-v1"
 
     # ---- Celery / Redis ------------------------------------------------------

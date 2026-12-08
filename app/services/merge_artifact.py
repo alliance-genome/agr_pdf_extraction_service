@@ -1276,6 +1276,7 @@ def load_merge_bundle(
     expected_skeleton_candidate_projection_ids: Mapping[SourceName, str],
     expected_pdf_sha256: str,
     expected_source_page_map_sha256: Mapping[SourceName, str],
+    skeletons: Mapping[SourceName, DocumentSkeleton] | None = None,
 ) -> tuple[str, dict, list]:
     manifest = json.loads(Path(bundle_manifest_path(merged_path)).read_text("utf-8"))
     if manifest.get("schema") != MANIFEST_SCHEMA or manifest.get("contract_id") != expected_contract_id:
@@ -1342,6 +1343,7 @@ def load_merge_bundle(
         audit,
         artifacts=artifacts,
         expected_contract_id=expected_contract_id,
+        skeletons=skeletons,
     )
     validate_merged_page_provenance_bytes(
         page_bytes,
