@@ -30,8 +30,8 @@ variable "git_sha" {
 
 variable "pdfium_release_tag" {
   type        = string
-  default     = "chromium/6721"
-  description = "Pinned bblanchon/pdfium-binaries release tag (forward-compatible with pdfium_6406 bindings)."
+  default     = "chromium/6462"
+  description = "Pinned bblanchon/pdfium-binaries release tag matching pdfium_6406 bindings."
 }
 
 data "amazon-ami" "dlami_ubuntu_gpu" {
@@ -57,7 +57,7 @@ source "amazon-ebs" "pdfx_v2" {
 
   launch_block_device_mappings {
     device_name           = "/dev/sda1"
-    volume_size           = 50
+    volume_size           = 80
     volume_type           = "gp3"
     iops                  = 3000
     throughput            = 250

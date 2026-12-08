@@ -4,7 +4,7 @@ set -euo pipefail
 
 export DEBIAN_FRONTEND=noninteractive
 SRC="/tmp/pdfx-src"
-PDFIUM_RELEASE_TAG="${PDFIUM_RELEASE_TAG:-chromium/6721}"
+PDFIUM_RELEASE_TAG="${PDFIUM_RELEASE_TAG:-chromium/6462}"
 
 echo "==> [1/8] System packages and users"
 sudo apt-get update -qq
@@ -63,7 +63,13 @@ sudo /opt/pdfx/venv/bin/pip install --no-cache-dir --upgrade pip
 sudo /opt/pdfx/venv/bin/pip install --no-cache-dir \
   --index-url https://download.pytorch.org/whl/cu124 \
   torch torchvision
-sudo /opt/pdfx/venv/bin/pip install --no-cache-dir -r /opt/pdfx/worker-v2/requirements.txt
+TORCH_PIN="$(/opt/pdfx/venv/bin/python -c "import torch, torchvision; print(f'torch=={torch.__version__}\ntorchvision=={torchvision.__version__}')")"
+printf '%s\n' "${TORCH_PIN}" > /tmp/pdfx-torch-constraints.txt
+sudo /opt/pdfx/venv/bin/pip install --no-cache-dir \
+  --extra-index-url https://download.pytorch.org/whl/cu124 \
+  -c /tmp/pdfx-torch-constraints.txt \
+  -r /opt/pdfx/worker-v2/requirements.txt
+rm -f /tmp/pdfx-torch-constraints.txt
 
 echo "==> [6/8] Pre-download & verify Docling ACCURATE + RapidOCR GPU models"
 sudo env \

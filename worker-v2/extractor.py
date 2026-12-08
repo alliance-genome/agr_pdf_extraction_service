@@ -86,27 +86,26 @@ class DoclingV2Engine:
             PdfPipelineOptions,
             RapidOcrOptions,
             TableFormerMode,
-            TableStructureOptions,
         )
         from docling.document_converter import DocumentConverter, PdfFormatOption
 
         device = AcceleratorDevice.CUDA if self.cuda_available else AcceleratorDevice.CPU
-        pipeline_options = PdfPipelineOptions(
-            do_ocr=do_ocr,
-            do_table_structure=True,
-            table_structure_options=TableStructureOptions(
-                mode=TableFormerMode.ACCURATE,
-                do_cell_matching=True,
-            ),
-            generate_picture_images=generate_picture_images,
-            images_scale=2.0 if generate_picture_images else 1.0,
-            accelerator_options=AcceleratorOptions(
-                device=device,
-                num_threads=int(os.getenv("DOCLING_NUM_THREADS", "4")),
-            ),
+        pipeline_options = PdfPipelineOptions()
+        pipeline_options.do_ocr = do_ocr
+        pipeline_options.do_table_structure = True
+        pipeline_options.table_structure_options.mode = TableFormerMode.ACCURATE
+        pipeline_options.table_structure_options.do_cell_matching = True
+        pipeline_options.generate_picture_images = generate_picture_images
+        pipeline_options.images_scale = 2.0 if generate_picture_images else 1.0
+        pipeline_options.accelerator_options = AcceleratorOptions(
+            device=device,
+            num_threads=int(os.getenv("DOCLING_NUM_THREADS", "4")),
         )
         if do_ocr:
-            pipeline_options.ocr_options = RapidOcrOptions(force_full_page_ocr=True)
+            pipeline_options.ocr_options = RapidOcrOptions(
+                backend="onnxruntime",
+                force_full_page_ocr=True,
+            )
 
         return DocumentConverter(
             format_options={

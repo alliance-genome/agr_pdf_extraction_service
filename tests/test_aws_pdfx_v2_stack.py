@@ -91,7 +91,7 @@ def test_v2_launch_template_enforces_imdsv2_fast_ebs_and_mixed_instances():
     assert lt["MetadataOptions"]["HttpPutResponseHopLimit"] == 1
 
     ebs = lt["BlockDeviceMappings"][0]["Ebs"]
-    assert ebs["VolumeSize"] == 50
+    assert ebs["VolumeSize"] == 80
     assert ebs["VolumeType"] == "gp3"
     assert ebs["VolumeInitializationRate"] == 300
     assert ebs["Encrypted"] is True
