@@ -37,6 +37,7 @@ from app.services.document_skeleton import (
     DocumentSkeleton,
     NativeStructureArtifact,
     SkeletonSelection,
+    _ProjectionClaimInventory,
     build_document_skeleton,
     choose_document_skeleton,
     effective_occurrence_region,
@@ -458,16 +459,53 @@ def _model_call_count(usage: Mapping) -> int:
     )
 
 
+def _prebuilt_skeleton_matches(
+    skeleton: object,
+    artifact: SourceArtifact,
+    native: NativeStructureArtifact | None,
+) -> bool:
+    """Verify a caller-supplied skeleton matches the exact artifact and native inputs."""
+
+    if not isinstance(skeleton, DocumentSkeleton):
+        return False
+    if (
+        skeleton.source != artifact.source
+        or skeleton.artifact_digest != artifact.digest
+    ):
+        return False
+    if native is not None and (
+        native.source != artifact.source
+        or native.markdown_digest != artifact.digest
+    ):
+        return False
+    expected_native_digest = None if native is None else native.native_digest
+    expected_receipt_digest = None if native is None else native.receipt_digest
+    expected_style_digest = None if native is None else native.native_style_digest
+    expected_page_count = None if native is None else native.expected_page_count
+    expected_covered_page_count = (
+        None if native is None else native.covered_page_count
+    )
+    return (
+        skeleton.native_artifact_digest == expected_native_digest
+        and skeleton.native_receipt_digest == expected_receipt_digest
+        and skeleton.native_style_digest == expected_style_digest
+        and skeleton.expected_page_count == expected_page_count
+        and skeleton.covered_page_count == expected_covered_page_count
+    )
+
+
 def _positive_style_italic_receipt(
     *,
     skeletons: Mapping[SourceName, DocumentSkeleton],
     artifacts: Mapping[SourceName, SourceArtifact],
     evidence_failures: Mapping[SourceName, str],
     transformations: list[dict],
+    inventory: _ProjectionClaimInventory | None = None,
 ) -> dict:
     """Reconcile the protected and auxiliary style ledgers after the overlay."""
 
-    inventory = _projection_claim_inventory(skeletons, artifacts)
+    if inventory is None:
+        inventory = _projection_claim_inventory(skeletons, artifacts)
     claims_by_id = {
         claim.claim_id: (source, claim)
         for source, donors in inventory.donors.items()
@@ -1059,6 +1097,7 @@ def merge_source_artifacts(
     completion_evidence: Mapping[SourceName, BaselineCompletionEvidence],
     native_structures: Mapping[SourceName, NativeStructureArtifact] | None = None,
     native_structure_failures: Mapping[SourceName, str] | None = None,
+    prebuilt_skeletons: Mapping[SourceName, DocumentSkeleton] | None = None,
     baseline_requirements: BaselineRequirements | None = None,
     benchmark_mode: bool = False,
     audit_event=None,
@@ -1190,16 +1229,22 @@ def merge_source_artifacts(
     skeletons = {}
     selectable_skeletons = {}
     skeleton_build_failures = {}
+    prebuilt_skeletons = prebuilt_skeletons or {}
     for source, artifact in sorted(artifacts.items()):
         evidence = completion_evidence.get(source)
-        try:
-            skeletons[source] = build_document_skeleton(
-                artifact,
-                native_structures.get(source),
-            )
-        except Exception as exc:
-            skeleton_build_failures[source] = type(exc).__name__
-            skeletons[source] = build_document_skeleton(artifact, None)
+        native = native_structures.get(source)
+        prebuilt = prebuilt_skeletons.get(source)
+        if _prebuilt_skeleton_matches(prebuilt, artifact, native):
+            skeletons[source] = prebuilt
+        else:
+            try:
+                skeletons[source] = build_document_skeleton(
+                    artifact,
+                    native,
+                )
+            except Exception as exc:
+                skeleton_build_failures[source] = type(exc).__name__
+                skeletons[source] = build_document_skeleton(artifact, None)
         if evidence is not None and not evidence.rejection_reasons(artifact):
             selectable_skeletons[source] = skeletons[source]
     native_evidence_failures = {
@@ -1374,7 +1419,9 @@ def merge_source_artifacts(
     ]
     effective_merge_quality = result.merge_quality
 
+    projection_inventory = None
     try:
+        projection_inventory = _projection_claim_inventory(skeletons, artifacts)
         merged_text, audit, emphasis_transformations = project_native_emphasis(
             merged_text,
             audit,
@@ -1385,6 +1432,7 @@ def merge_source_artifacts(
                 if llm is None
                 else llm.resolve_bounded_id_choice_with_receipt
             ),
+            inventory=projection_inventory,
         )
         skeleton_transformations = [
             *skeleton_transformations,
@@ -1460,6 +1508,7 @@ def merge_source_artifacts(
             skeletons,
             artifacts,
             reason="baseline_fallback_after_repetition",
+            inventory=projection_inventory,
         )
 
     # Alliance errors are categorically forbidden for every persisted outcome,
@@ -1467,6 +1516,7 @@ def merge_source_artifacts(
     # an error, choose a complete source and render only conservative heading
     # markers; never ask a model to author replacement publication text.
     precommit_abc_report = abc_markdown_report(merged_text)
+    abc_report = precommit_abc_report
     if (
         precommit_abc_report.get("valid") is not True
         or precommit_abc_report.get("error_rule_ids") != []
@@ -1507,8 +1557,10 @@ def merge_source_artifacts(
                 skeletons,
                 artifacts,
                 reason="alliance_error_source_delivery",
+                inventory=projection_inventory,
             ),
         ]
+        abc_report = abc_markdown_report(merged_text)
 
     if (
         structural_resolution_failure is not None
@@ -1524,7 +1576,6 @@ def merge_source_artifacts(
         *skeleton_selection_events,
         *([] if selector is None else selector.events),
     ]
-    abc_report = abc_markdown_report(merged_text)
     semantic_receipt = build_semantic_payload_receipt(
         merged_text,
         audit,
@@ -1542,7 +1593,9 @@ def merge_source_artifacts(
         artifacts=artifacts,
         evidence_failures=native_evidence_failures,
         transformations=skeleton_transformations,
+        inventory=projection_inventory,
     )
+    projection_inventory = None
     projection_declines = Counter(
         str(event.get("reason", "unknown"))
         for event in skeleton_transformations
@@ -1831,6 +1884,7 @@ def merge_finished_extractor_outputs(
     ] | None = None,
     native_structures: Mapping[SourceName, NativeStructureArtifact] | None = None,
     native_structure_failures: Mapping[SourceName, str] | None = None,
+    prebuilt_skeletons: Mapping[SourceName, DocumentSkeleton] | None = None,
     benchmark_mode: bool = False,
     audit_event=None,
 ) -> tuple[str | None, dict, list]:
@@ -1857,6 +1911,7 @@ def merge_finished_extractor_outputs(
         ),
         native_structures=native_structures,
         native_structure_failures=native_structure_failures,
+        prebuilt_skeletons=prebuilt_skeletons,
         benchmark_mode=benchmark_mode,
         audit_event=audit_event,
     )

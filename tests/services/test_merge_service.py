@@ -1,3 +1,4 @@
+from dataclasses import replace
 from pathlib import Path
 import copy
 import hashlib
@@ -684,13 +685,16 @@ def test_alliance_error_delivery_replaces_prior_repetition_style_ledger(
             }
         return report
 
-    def record_fallback_reconciliation(text, skeletons, artifacts, *, reason):
+    def record_fallback_reconciliation(
+        text, skeletons, artifacts, *, reason, inventory=None
+    ):
         reconciliation_reasons.append(reason)
         return real_reconcile_native_emphasis_fallback(
             text,
             skeletons,
             artifacts,
             reason=reason,
+            inventory=inventory,
         )
 
     monkeypatch.setattr(
@@ -2679,3 +2683,183 @@ def test_baseline_rejection_retains_safe_reason_codes():
             requirements=FRAGMENT_REQUIREMENTS,
         )
     assert caught.value.rejections == {"docling": ["forbidden_controls"]}
+
+
+def test_prebuilt_skeletons_reuse_matching_and_reject_mismatched(monkeypatch):
+    marker, artifact, marker_native = _plain_marker_with_native_dpp()
+    prebuilt = build_document_skeleton(artifact, marker_native)
+    evidence = completion_evidence_for_finished_artifacts({"marker": artifact})
+
+    baseline_merged, baseline_metrics, baseline_audit = merge_source_artifacts(
+        "",
+        "",
+        marker,
+        None,
+        completion_evidence=evidence,
+        native_structures={"marker": marker_native},
+        baseline_requirements=FRAGMENT_REQUIREMENTS,
+    )
+
+    real_build = merge_service_module.build_document_skeleton
+    build_calls = []
+
+    def counting_build(art, native=None):
+        build_calls.append((art.source, None if native is None else native.native_digest))
+        return real_build(art, native)
+
+    monkeypatch.setattr(merge_service_module, "build_document_skeleton", counting_build)
+
+    reused_merged, reused_metrics, reused_audit = merge_source_artifacts(
+        "",
+        "",
+        marker,
+        None,
+        completion_evidence=evidence,
+        native_structures={"marker": marker_native},
+        prebuilt_skeletons={"marker": prebuilt},
+        baseline_requirements=FRAGMENT_REQUIREMENTS,
+    )
+    assert build_calls == []
+    assert reused_merged == baseline_merged
+    assert reused_metrics == baseline_metrics
+    assert reused_audit == baseline_audit
+
+    # Stale/mismatched skeletons must be ignored and safely rebuilt.
+    for bad_skeleton in (
+        replace(prebuilt, artifact_digest="0" * 64),
+        replace(prebuilt, native_artifact_digest="0" * 64),
+        replace(prebuilt, native_receipt_digest="0" * 64),
+        replace(prebuilt, native_style_digest="0" * 64),
+        replace(prebuilt, expected_page_count=99),
+        replace(prebuilt, covered_page_count=99),
+        replace(prebuilt, source="docling"),
+    ):
+        build_calls.clear()
+        rebuilt_merged, rebuilt_metrics, rebuilt_audit = merge_source_artifacts(
+            "",
+            "",
+            marker,
+            None,
+            completion_evidence=evidence,
+            native_structures={"marker": marker_native},
+            prebuilt_skeletons={"marker": bad_skeleton},
+            baseline_requirements=FRAGMENT_REQUIREMENTS,
+        )
+        assert len(build_calls) == 1
+        assert rebuilt_merged == baseline_merged
+        assert rebuilt_metrics == baseline_metrics
+        assert rebuilt_audit == baseline_audit
+
+    # Celery fallback skeleton (native_artifact_digest=None) alongside a broken
+    # native structure must not skip rebuild or mask native_structure_invalid.
+    broken_native = NativeStructureArtifact.for_test("marker", artifact, b"{not json")
+    fallback_prebuilt = real_build(artifact, None)
+    build_calls.clear()
+    broken_merged, broken_metrics, _broken_audit = merge_source_artifacts(
+        "",
+        "",
+        marker,
+        None,
+        completion_evidence=evidence,
+        native_structures={"marker": broken_native},
+        prebuilt_skeletons={"marker": fallback_prebuilt},
+        baseline_requirements=FRAGMENT_REQUIREMENTS,
+    )
+    assert broken_merged is not None
+    assert len(build_calls) == 2
+    assert broken_metrics["native_italic_evidence_failures"]["marker"].startswith(
+        "native_structure_invalid:"
+    )
+
+    # A native artifact whose source or markdown_digest disagrees with the
+    # Markdown artifact must never reuse a prebuilt skeleton; rebuild must run
+    # and record ConsensusContractError just as without prebuilt_skeletons.
+    for bad_native in (
+        replace(marker_native, markdown_digest="0" * 64),
+        replace(marker_native, source="docling"),
+    ):
+        build_calls.clear()
+        fresh_merged, fresh_metrics, fresh_audit = merge_source_artifacts(
+            "",
+            "",
+            marker,
+            None,
+            completion_evidence=evidence,
+            native_structures={"marker": bad_native},
+            baseline_requirements=FRAGMENT_REQUIREMENTS,
+        )
+        build_calls.clear()
+        rebuilt_merged, rebuilt_metrics, rebuilt_audit = merge_source_artifacts(
+            "",
+            "",
+            marker,
+            None,
+            completion_evidence=evidence,
+            native_structures={"marker": bad_native},
+            prebuilt_skeletons={"marker": prebuilt},
+            baseline_requirements=FRAGMENT_REQUIREMENTS,
+        )
+        assert len(build_calls) == 2
+        assert rebuilt_merged == fresh_merged
+        assert rebuilt_metrics == fresh_metrics
+        assert rebuilt_audit == fresh_audit
+        assert (
+            rebuilt_metrics["native_italic_evidence_failures"]["marker"]
+            == "native_structure_invalid:ConsensusContractError"
+        )
+
+
+def test_merge_reuses_projection_inventory_and_precommit_abc_report(monkeypatch):
+    import app.services.document_skeleton as document_skeleton_module
+
+    marker, artifact, marker_native = _plain_marker_with_native_dpp()
+    evidence = completion_evidence_for_finished_artifacts({"marker": artifact})
+
+    merge_inventory_calls = 0
+    real_inventory = document_skeleton_module._projection_claim_inventory
+
+    def counting_merge_inventory(skeletons, artifacts):
+        nonlocal merge_inventory_calls
+        merge_inventory_calls += 1
+        return real_inventory(skeletons, artifacts)
+
+    validator_inventory_calls = 0
+
+    def counting_validator_inventory(skeletons, artifacts):
+        nonlocal validator_inventory_calls
+        validator_inventory_calls += 1
+        return real_inventory(skeletons, artifacts)
+
+    abc_calls = 0
+    real_abc = merge_service_module.abc_markdown_report
+
+    def counting_abc(text):
+        nonlocal abc_calls
+        abc_calls += 1
+        return real_abc(text)
+
+    monkeypatch.setattr(
+        merge_service_module, "_projection_claim_inventory", counting_merge_inventory
+    )
+    monkeypatch.setattr(
+        document_skeleton_module,
+        "_projection_claim_inventory",
+        counting_validator_inventory,
+    )
+    monkeypatch.setattr(merge_service_module, "abc_markdown_report", counting_abc)
+
+    merged, metrics, audit = merge_source_artifacts(
+        "",
+        "",
+        marker,
+        None,
+        completion_evidence=evidence,
+        native_structures={"marker": marker_native},
+        baseline_requirements=FRAGMENT_REQUIREMENTS,
+    )
+    assert merged is not None
+    assert metrics["italic_preservation"]["all_protected_italics_retained"] is True
+    assert audit
+    assert merge_inventory_calls == 1
+    assert validator_inventory_calls == 1
+    assert abc_calls == 1

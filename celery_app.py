@@ -1358,6 +1358,7 @@ def _finalize_sources(
                         native_structure_failures=(
                             runtime_native_structure_failures
                         ),
+                        prebuilt_skeletons=runtime_skeletons,
                         benchmark_mode=Config.PDFX_BENCHMARK_MODE,
                         audit_event=lambda stage, status, **details: _safe_log_event(
                             audit_logger, stage, status, **details

@@ -3779,3 +3779,59 @@ def test_model_selected_order_crossing_is_diagnostic_not_a_veto():
         event.get("reason") == "model_selection_non_monotone"
         for event in events
     )
+
+
+def test_shared_character_alignment_identity_fast_path_matches_sequence_matcher():
+    import hashlib
+    import json
+    from difflib import SequenceMatcher
+    from app.services.document_skeleton import (
+        _SharedCharacterAlignment,
+        _alignment_characters,
+        _shared_character_alignment,
+    )
+
+    cases = [
+        ("Gene dpp is active.", "Gene dpp is active.", 5, 8),
+        ("A ﬁnding in dpp.", "A finding in dpp.", 2, 9),
+        ("D. melanogaster (wt)", "D.  melanogaster [wt]", 0, 15),
+        ("Gene dpp vs wg.", "Gene dpp and wg.", 5, 8),
+    ]
+    for source, target, start, end in cases:
+        alignment = _shared_character_alignment(source, target)
+        assert alignment is not None
+        source_chars, source_positions = _alignment_characters(source)
+        target_chars, target_positions = _alignment_characters(target)
+        expected_opcodes = SequenceMatcher(
+            None, source_chars, target_chars, autojunk=False
+        ).get_opcodes()
+        expected_map: list[int | None] = [None] * len(source_chars)
+        for tag, left_start, left_end, right_start, _right_end in expected_opcodes:
+            if tag != "equal":
+                continue
+            for offset in range(left_end - left_start):
+                expected_map[left_start + offset] = right_start + offset
+        expected_digest = hashlib.sha256(
+            json.dumps(expected_opcodes, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        reference = _SharedCharacterAlignment(
+            source=source,
+            target=target,
+            source_positions=source_positions,
+            target_positions=target_positions,
+            source_to_target=tuple(expected_map),
+            alignment_digest=expected_digest,
+        )
+        assert alignment.source_positions == source_positions
+        assert alignment.target_positions == target_positions
+        assert alignment.source_to_target == tuple(expected_map)
+        assert alignment.alignment_digest == expected_digest
+        first_interval = alignment.interval(start, end)
+        second_interval = alignment.interval(start, end)
+        assert first_interval is not None
+        assert first_interval == reference.interval(start, end)
+        assert second_interval == first_interval
+
+    assert _shared_character_alignment("", "abc") is None
+    assert _shared_character_alignment("---", "---") is None
+    assert _shared_character_alignment("abc", "...") is None
