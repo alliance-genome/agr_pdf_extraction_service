@@ -144,16 +144,39 @@ class DoclingV2Engine:
         self.ready = True
         logger.info("Docling v2 worker ready in %.2fs", elapsed)
 
+    def _clear_secondary_converters(self, *, keep: str | None = None) -> None:
+        cleared = False
+        if keep != "ocr" and self._ocr_converter is not None:
+            self._ocr_converter = None
+            cleared = True
+        if keep != "ocr_images" and self._ocr_images_converter is not None:
+            self._ocr_images_converter = None
+            cleared = True
+        if keep != "digital_images" and self._digital_images_converter is not None:
+            self._digital_images_converter = None
+            cleared = True
+        if cleared:
+            gc.collect()
+            if self.cuda_available:
+                try:
+                    import torch
+
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+
     def _get_converter(self, *, is_scanned: bool, extract_images: bool) -> Any:
         if is_scanned:
             if extract_images:
                 if self._ocr_images_converter is None:
+                    self._clear_secondary_converters(keep="ocr_images")
                     logger.info("Lazily initializing RapidOCR+images Docling converter")
                     self._ocr_images_converter = self._build_converter(
                         do_ocr=True, generate_picture_images=True
                     )
                 return self._ocr_images_converter
             if self._ocr_converter is None:
+                self._clear_secondary_converters(keep="ocr")
                 logger.info("Lazily initializing RapidOCR Docling converter for scanned PDF")
                 self._ocr_converter = self._build_converter(
                     do_ocr=True, generate_picture_images=False
@@ -161,6 +184,7 @@ class DoclingV2Engine:
             return self._ocr_converter
         if extract_images:
             if self._digital_images_converter is None:
+                self._clear_secondary_converters(keep="digital_images")
                 logger.info("Initializing Docling digital+images converter")
                 self._digital_images_converter = self._build_converter(
                     do_ocr=False, generate_picture_images=True

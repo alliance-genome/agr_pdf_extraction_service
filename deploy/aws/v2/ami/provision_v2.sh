@@ -125,7 +125,7 @@ sudo install -m 0755 "${SRC}/scripts/load_ssm_env.sh" /opt/pdfx/bin/load_ssm_env
 sudo install -m 0755 "${SRC}/scripts/block_worker_imds.sh" /opt/pdfx/bin/block_worker_imds.sh
 
 sudo tee /etc/sudoers.d/pdfx-api-worker-restart >/dev/null <<'EOF'
-pdfx-api ALL=(root) NOPASSWD: /bin/systemctl restart pdfx-worker@8081.service, /bin/systemctl restart pdfx-worker@8082.service
+pdfx-api ALL=(root) NOPASSWD: /bin/systemctl restart pdfx-worker@8081.service, /bin/systemctl restart pdfx-worker@8082.service, /bin/systemctl restart pdfx-worker@8083.service
 EOF
 sudo chmod 0440 /etc/sudoers.d/pdfx-api-worker-restart
 sudo visudo -cf /etc/sudoers.d/pdfx-api-worker-restart
@@ -145,8 +145,8 @@ sudo chmod 0770 /var/lib/pdfx/scratch
 
 sudo systemctl daemon-reload
 sudo systemctl disable dlami-nvme.service 2>/dev/null || true
-# Enable host prep + 2 isolated GPU worker slots at boot; UserData writes stack-specific SSM prefix overrides and enables pdfx-env + pdfx-api.
-sudo systemctl enable pdfx-nvme.service pdfx-imds-block.service pdfx-worker@8081.service pdfx-worker@8082.service
+# Enable host prep + 3 isolated GPU worker slots at boot; UserData writes stack-specific SSM prefix overrides and enables pdfx-env + pdfx-api.
+sudo systemctl enable pdfx-nvme.service pdfx-imds-block.service pdfx-worker@8081.service pdfx-worker@8082.service pdfx-worker@8083.service
 
 echo "==> [8/8] Clean build caches to keep AMI lean"
 rm -rf "${SRC}" "${HOME}/.cargo" "${HOME}/.rustup"
