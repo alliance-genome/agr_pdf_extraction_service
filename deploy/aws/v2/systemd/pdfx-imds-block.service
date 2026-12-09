@@ -1,7 +1,7 @@
 [Unit]
 Description=Block EC2 IMDS access for unprivileged pdfx-worker UID
 After=network-pre.target
-Before=pdfx-worker@8081.service pdfx-worker@8082.service pdfx-worker@8083.service
+Before=pdfx-worker@8081.service pdfx-worker@8082.service
 
 [Service]
 Type=oneshot

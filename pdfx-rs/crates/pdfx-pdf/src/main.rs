@@ -7,8 +7,8 @@ use clap::{Parser, Subcommand};
 
 use pdfx_pdf::italicizer::{align_italics_to_markdown, extract_pdf_tokens};
 use pdfx_pdf::normalize::{
-    normalize_docling_soft_hyphens, normalize_h1_headings, normalize_pipe_tables,
-    normalize_trailing_newline,
+    normalize_canonical_section_headings, normalize_docling_soft_hyphens, normalize_h1_headings,
+    normalize_pipe_tables, normalize_trailing_newline,
 };
 use pdfx_pdf::pdfium_loader::load_pdfium;
 use pdfx_pdf::prep::inspect_and_prepare;
@@ -62,6 +62,7 @@ fn main() -> Result<()> {
                 .with_context(|| format!("Failed to read {}", input_md.display()))?;
             let (mut md_out, shy_stats) = normalize_docling_soft_hyphens(&md_in);
             md_out = normalize_h1_headings(&md_out);
+            md_out = normalize_canonical_section_headings(&md_out);
             md_out = normalize_pipe_tables(&md_out);
             md_out = normalize_trailing_newline(&md_out);
             fs::write(&output_md, md_out.as_bytes())
@@ -92,11 +93,11 @@ fn main() -> Result<()> {
             let md_in = fs::read_to_string(&input_md)
                 .with_context(|| format!("Failed to read {}", input_md.display()))?;
             let tokens = extract_pdf_tokens(&pdfium, &input_pdf)?;
-            let mut md_out = align_italics_to_markdown(&md_in, &tokens);
-            let (norm_md, shy_stats) = normalize_docling_soft_hyphens(&md_out);
-            md_out = norm_md;
+            let (pre_norm_md, shy_stats) = normalize_docling_soft_hyphens(&md_in);
+            let mut md_out = align_italics_to_markdown(&pre_norm_md, &tokens);
             if !raw_md {
                 md_out = normalize_h1_headings(&md_out);
+                md_out = normalize_canonical_section_headings(&md_out);
                 md_out = normalize_pipe_tables(&md_out);
                 md_out = normalize_trailing_newline(&md_out);
             }

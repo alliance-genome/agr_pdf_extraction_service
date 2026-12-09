@@ -12,7 +12,12 @@ static COORD_WORD_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static H1_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^# [^\n]+").unwrap());
+static H2_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^## ([^\r\n]+)(\r?\n?)$").unwrap());
 static ANY_HEADING_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^#{1,6} ").unwrap());
+static SEG_SENTINEL_LINE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^<pdfxseg\s+id="\d+"\s*/?>\r?\n?$"#).unwrap());
+static LEADING_SECTION_NUM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^(?:\d+(?:\.\d+)*|[ivx]+)\s*(?:[.)|:]|\s)\s*").unwrap());
 static PIPE_ROW_LINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\|.*\|[ \t]*\r?\n?$").unwrap());
 static PIPE_SEP_LINE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\|(?:[ \t]*:?-{2,}:?[ \t]*\|)+[ \t]*\r?\n?$").unwrap());
@@ -22,13 +27,20 @@ static PIPE_SHORT_DASH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?P<l>\|
 pub struct SoftHyphenStats {
     pub hyphenated_compounds: usize,
     pub spaced_hyphens: usize,
+    pub redundant_after_hyphen: usize,
+    pub split_words: usize,
     pub remaining: usize,
 }
 
-/// Exact port of `app/services/docling_service.py::normalize_docling_soft_hyphens`.
+/// Normalize Docling hyphen + soft-hyphen pairs and line-wrap soft-hyphen splits.
 ///
-/// Only normalizes known Docling hyphen + soft-hyphen shapes (`-\u00ad `) so no visible
-/// character is added or removed, and ambiguous standalone soft hyphens remain untouched.
+/// Handled shapes:
+/// 1. `a-\u00ad b` (non-coordinating) -> `a-b` (`hyphenated_compounds`)
+/// 2. `3-\u00ad to 4` / `a -\u00ad b` -> `3- to 4` / `a - b` (`spaced_hyphens`)
+/// 3. `Dcp-\u00ad1` / `TurboID-\u00adbased` / `(CRY-\u00ad)` -> drop redundant `\u00ad` after real `-` (`redundant_after_hyphen`)
+/// 4. `ver\u00ad satile` -> `versatile` (Unicode soft-hyphen line-wrap split between word chars, `split_words`)
+///
+/// A hyphen at the very start of a line is untouched so it cannot become a Markdown list item.
 pub fn normalize_docling_soft_hyphens(markdown: &str) -> (String, SoftHyphenStats) {
     if !markdown.contains(SOFT_HYPHEN) {
         return (markdown.to_string(), SoftHyphenStats::default());
@@ -36,7 +48,6 @@ pub fn normalize_docling_soft_hyphens(markdown: &str) -> (String, SoftHyphenStat
 
     let mut out = String::with_capacity(markdown.len());
     let mut stats = SoftHyphenStats::default();
-    let bytes = markdown.as_bytes();
     let mut i = 0;
 
     while i < markdown.len() {
@@ -78,17 +89,98 @@ pub fn normalize_docling_soft_hyphens(markdown: &str) -> (String, SoftHyphenStat
                     i = after_shy;
                     continue;
                 }
+
+                // Real hyphen immediately followed by invisible soft hyphen (`Dcp-\u00ad1`):
+                // keep the visible hyphen and drop the redundant U+00AD.
+                out.push('-');
+                stats.redundant_after_hyphen += 1;
+                i = after_shy;
+                continue;
+            }
+        } else if ch == SOFT_HYPHEN {
+            // Line-wrap soft hyphen emitted by Docling as `<word>\u00ad <continuation>`:
+            // Restrict to genuine typographic word splits (alphabetic >=2 chars on both sides,
+            // lowercase continuation or all-caps pair, not a coordinating word) so numeric ranges,
+            // single-letter prefixes (`N-terminal`), and capitalized compounds (`UAS-Gal4`) are
+            // never corrupted if a PDF maps hyphen/en-dash to U+00AD.
+            let after_shy = i + ch_len;
+            let rest = &markdown[after_shy..];
+            let ws_len = rest
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            if ws_len > 0 && is_safe_soft_hyphen_word_split(&markdown[..i], &rest[ws_len..]) {
+                stats.split_words += 1;
+                i = after_shy + ws_len;
+                continue;
             }
         }
 
-        // Preserve byte-exact character
-        let _ = bytes;
         out.push(ch);
         i += ch_len;
     }
 
     stats.remaining = out.chars().filter(|&c| c == SOFT_HYPHEN).count();
     (out, stats)
+}
+
+fn is_safe_soft_hyphen_word_split(before: &str, after_ws: &str) -> bool {
+    let left_len_bytes = before
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| c.is_alphabetic())
+        .last()
+        .map(|(idx, _)| before.len() - idx)
+        .unwrap_or(0);
+    if left_len_bytes == 0 {
+        return false;
+    }
+    let left_start = before.len() - left_len_bytes;
+    // Do not fuse if the alphabetic prefix is immediately attached to a digit (e.g. `24h\u00ad ...`)
+    if before[..left_start]
+        .chars()
+        .next_back()
+        .is_some_and(|c| c.is_numeric())
+    {
+        return false;
+    }
+    let left_token = &before[left_start..];
+    if left_token.chars().count() < 2 {
+        return false;
+    }
+
+    let right_end = after_ws
+        .char_indices()
+        .take_while(|&(_, c)| c.is_alphabetic())
+        .last()
+        .map(|(idx, c)| idx + c.len_utf8())
+        .unwrap_or(0);
+    if right_end == 0 {
+        return false;
+    }
+    if after_ws[right_end..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_numeric())
+    {
+        return false;
+    }
+    let right_token = &after_ws[..right_end];
+    if right_token.chars().count() < 2 {
+        return false;
+    }
+
+    if COORD_WORD_PREFIX
+        .find(after_ws)
+        .is_some_and(|m| !after_ws[m.end()..].starts_with('-'))
+    {
+        return false;
+    }
+
+    let right_starts_lower = right_token.chars().next().is_some_and(|c| c.is_lowercase());
+    let both_all_upper = left_token.chars().all(|c| c.is_uppercase())
+        && right_token.chars().all(|c| c.is_uppercase());
+    right_starts_lower || both_all_upper
 }
 
 /// Text-preserving Alliance Markdown H1 hygiene (`S01` / `S02` prevention):
@@ -114,6 +206,159 @@ pub fn normalize_h1_headings(markdown: &str) -> String {
         }
     }
     out
+}
+
+/// Canonicalize standard Alliance Markdown H2 section headings for `agr-abc-document-parsers`
+/// (`md_reader.py` matches `"Abstract"`, `"References"`, `"Acknowledgments"`, etc. case-sensitively):
+/// - Normalizes `## ABSTRACT`, `## A B S T R A C T`, `## a b s t r a c t`, and front-matter `## SUMMARY`
+///   (before any body section) to `## Abstract`.
+/// - Promotes an isolated front-matter all-caps `SUMMARY` or `ABSTRACT` paragraph line (after H1 and
+///   before any body section, when no `## Abstract` exists yet) to `## Abstract`.
+/// - Normalizes case variants of standard back-matter H2 headings (`References`, `Acknowledgments`,
+///   `Funding`, `Author Notes`, `Competing Interests`, `Data Availability`, `Author Contributions`).
+pub fn normalize_canonical_section_headings(markdown: &str) -> String {
+    let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+    let mut out = String::with_capacity(markdown.len() + 32);
+    let mut seen_h1 = false;
+    let mut seen_body_heading = false;
+    let mut seen_abstract = false;
+
+    for (idx, &ln) in lines.iter().enumerate() {
+        if H1_LINE.is_match(ln) {
+            seen_h1 = true;
+            out.push_str(ln);
+            continue;
+        }
+
+        if let Some(caps) = H2_LINE.captures(ln) {
+            let raw_text = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let eol = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+            let key = canonical_heading_key(raw_text);
+            let body_key = LEADING_SECTION_NUM.replace(&key, "").trim().to_string();
+
+            if is_body_section_key(&body_key) {
+                seen_body_heading = true;
+            }
+
+            let canonical = match key.as_str() {
+                "abstract" => {
+                    seen_abstract = true;
+                    Some("Abstract")
+                }
+                "summary" if !seen_body_heading && !seen_abstract => {
+                    seen_abstract = true;
+                    Some("Abstract")
+                }
+                "references" => {
+                    seen_body_heading = true;
+                    Some("References")
+                }
+                "acknowledgments" | "acknowledgements" => {
+                    seen_body_heading = true;
+                    Some("Acknowledgments")
+                }
+                "funding" => {
+                    seen_body_heading = true;
+                    Some("Funding")
+                }
+                "author notes" => {
+                    seen_body_heading = true;
+                    Some("Author Notes")
+                }
+                "competing interests" => {
+                    seen_body_heading = true;
+                    Some("Competing Interests")
+                }
+                "data availability" => {
+                    seen_body_heading = true;
+                    Some("Data Availability")
+                }
+                "author contributions" => {
+                    seen_body_heading = true;
+                    Some("Author Contributions")
+                }
+                _ => None,
+            };
+
+            if let Some(canon) = canonical {
+                out.push_str("## ");
+                out.push_str(canon);
+                out.push_str(eol);
+            } else {
+                out.push_str(ln);
+            }
+            continue;
+        }
+
+        // Standalone all-caps front-matter `SUMMARY` / `ABSTRACT` line (e.g. Cell Press / iScience)
+        if seen_h1 && !seen_body_heading && !seen_abstract && !SEG_SENTINEL_LINE.is_match(ln) {
+            let (body, eol) = split_line_ending(ln);
+            let stripped = body.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | ':'));
+            if (stripped == "SUMMARY" || stripped == "ABSTRACT")
+                && is_isolated_block_line(&lines, idx)
+            {
+                seen_abstract = true;
+                out.push_str("## Abstract");
+                out.push_str(eol);
+                continue;
+            }
+        }
+
+        out.push_str(ln);
+    }
+
+    out
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    if let Some(s) = line.strip_suffix("\r\n") {
+        (s, "\r\n")
+    } else if let Some(s) = line.strip_suffix('\n') {
+        (s, "\n")
+    } else {
+        (line, "")
+    }
+}
+
+fn canonical_heading_key(raw: &str) -> String {
+    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | ':'));
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    // Collapse Elsevier-style letter-spaced small-caps headings like "A B S T R A C T"
+    if tokens.len() >= 4 && tokens.iter().all(|t| t.len() == 1 && t.bytes().all(|b| b.is_ascii_alphabetic())) {
+        return tokens.concat().to_ascii_lowercase();
+    }
+    tokens.join(" ").to_ascii_lowercase()
+}
+
+fn is_body_section_key(key: &str) -> bool {
+    matches!(
+        key,
+        "introduction"
+            | "background"
+            | "results"
+            | "results and discussion"
+            | "methods"
+            | "materials and methods"
+            | "material and methods"
+            | "experimental procedures"
+            | "discussion"
+            | "conclusions"
+            | "conclusion"
+            | "references"
+    )
+}
+
+fn is_isolated_block_line(lines: &[&str], idx: usize) -> bool {
+    let prev_blank = lines[..idx]
+        .iter()
+        .rev()
+        .find(|&&l| !SEG_SENTINEL_LINE.is_match(l))
+        .is_none_or(|&l| l.trim().is_empty());
+    let next_blank = lines[idx + 1..]
+        .iter()
+        .find(|&&l| !SEG_SENTINEL_LINE.is_match(l))
+        .is_none_or(|&l| l.trim().is_empty());
+    prev_blank && next_blank
 }
 
 /// Text-preserving Alliance Markdown `S07` pipe-table hygiene:
@@ -195,14 +440,100 @@ mod tests {
         assert_eq!(out, "A protein-coding gene and 3- to 4 fold.");
         assert_eq!(stats.hyphenated_compounds, 1);
         assert_eq!(stats.spaced_hyphens, 1);
+        assert_eq!(stats.redundant_after_hyphen, 0);
+        assert_eq!(stats.split_words, 0);
         assert_eq!(stats.remaining, 0);
     }
 
     #[test]
-    fn preserves_ambiguous_standalone_soft_hyphen() {
-        let (out, stats) = normalize_docling_soft_hyphens("dpp\u{00ad} lacZ");
-        assert_eq!(out, "dpp\u{00ad} lacZ");
-        assert_eq!(stats.remaining, 1);
+    fn normalizes_redundant_soft_hyphen_after_hyphen_and_split_words() {
+        let (out, stats) = normalize_docling_soft_hyphens(
+            "Dcp-\u{00ad}1 and TurboID-\u{00ad}based and (CRY-\u{00ad}) are ver\u{00ad} satile INTRO\u{00ad} DUCTION.",
+        );
+        assert_eq!(
+            out,
+            "Dcp-1 and TurboID-based and (CRY-) are versatile INTRODUCTION."
+        );
+        assert_eq!(stats.redundant_after_hyphen, 3);
+        assert_eq!(stats.split_words, 2);
+        assert_eq!(stats.remaining, 0);
+    }
+
+    #[test]
+    fn preserves_unsafe_soft_hyphen_shapes_without_corrupting_tokens() {
+        let input = "-\u{00ad} keep\nQuanti\u{00ad}cation 10\u{00ad} 20 Dcp\u{00ad} 1 N\u{00ad} terminal UAS\u{00ad} Gal4 pre\u{00ad} and post";
+        let (out, stats) = normalize_docling_soft_hyphens(input);
+        assert_eq!(out, input);
+        assert_eq!(stats.split_words, 0);
+        assert_eq!(stats.remaining, 7);
+    }
+
+    #[test]
+    fn canonicalizes_abstract_summary_and_backmatter_headings() {
+        let md = "# Title\n\n## A B S T R A C T\n\nBody.\n\n## I. Introduction\n\nText.\n\n## Summary\n\nClosing summary.\n\n## ACKNOWLEDGEMENTS\n\nThanks.\n\n## REFERENCES\n\nRef 1.\n";
+        assert_eq!(
+            normalize_canonical_section_headings(md),
+            "# Title\n\n## Abstract\n\nBody.\n\n## I. Introduction\n\nText.\n\n## Summary\n\nClosing summary.\n\n## Acknowledgments\n\nThanks.\n\n## References\n\nRef 1.\n"
+        );
+
+        // Roman numeral body heading before Summary (no prior Abstract) must NOT turn closing Summary into Abstract
+        let roman = "# Title\n\n## I. Introduction\n\nText.\n\n## Summary\n\nClosing.\n";
+        assert_eq!(normalize_canonical_section_headings(roman), roman);
+
+        // Back-matter heading before Summary must NOT turn closing Summary into Abstract
+        let back = "# Title\n\n## Acknowledgments\n\nThanks.\n\n## Summary\n\nClosing.\n";
+        assert_eq!(normalize_canonical_section_headings(back), back);
+
+        // Trailing colon outside bold markers
+        let bold_colon = "# Title\n\n## **ABSTRACT**:\n\nAbs.\n";
+        assert_eq!(
+            normalize_canonical_section_headings(bold_colon),
+            "# Title\n\n## Abstract\n\nAbs.\n"
+        );
+
+        // Cell Press standalone SUMMARY paragraph before INTRODUCTION (with pdfxseg sentinels)
+        let cell = "# iScience\n\n<pdfxseg id=\"5\"/>\nSUMMARY\n\n<pdfxseg id=\"6\"/>\nAbstract text.\n\n## INTRODUCTION\n";
+        assert_eq!(
+            normalize_canonical_section_headings(cell),
+            "# iScience\n\n<pdfxseg id=\"5\"/>\n## Abstract\n\n<pdfxseg id=\"6\"/>\nAbstract text.\n\n## INTRODUCTION\n"
+        );
+
+        // Non-isolated SUMMARY line immediately followed by text stays untouched (S08 safety)
+        let non_isolated = "# Title\n\nSUMMARY\nImmediate next line.\n\n## Introduction\n";
+        assert_eq!(
+            normalize_canonical_section_headings(non_isolated),
+            non_isolated
+        );
+
+        // Front-matter ## SUMMARY before body becomes ## Abstract, while ## Author summary stays untouched
+        let plos = "# Title\n\n## SUMMARY\n\nAbs.\n\n## Author summary\n\nPlain.\n";
+        assert_eq!(
+            normalize_canonical_section_headings(plos),
+            "# Title\n\n## Abstract\n\nAbs.\n\n## Author summary\n\nPlain.\n"
+        );
+    }
+
+    #[test]
+    fn pre_italicizer_soft_hyphen_cleanup_fuses_split_italics_and_hyphenated_genes() {
+        use crate::italicizer::{align_italics_to_markdown, PdfToken};
+
+        let raw_md = "We studied Mus muscu\u{00ad} lus and 11-\u{00ad}cis and UAS-\u{00ad} lacZ.";
+        let tokens = vec![
+            PdfToken { word: "we".into(), is_italic: false, run_id: 0 },
+            PdfToken { word: "studied".into(), is_italic: false, run_id: 0 },
+            PdfToken { word: "mus".into(), is_italic: true, run_id: 1 },
+            PdfToken { word: "musculus".into(), is_italic: true, run_id: 1 },
+            PdfToken { word: "and".into(), is_italic: false, run_id: 2 },
+            PdfToken { word: "11".into(), is_italic: false, run_id: 2 },
+            PdfToken { word: "cis".into(), is_italic: true, run_id: 3 },
+            PdfToken { word: "and".into(), is_italic: false, run_id: 4 },
+            PdfToken { word: "uas".into(), is_italic: false, run_id: 4 },
+            PdfToken { word: "lacz".into(), is_italic: true, run_id: 5 },
+        ];
+        let (norm, stats) = normalize_docling_soft_hyphens(raw_md);
+        assert_eq!(stats.remaining, 0);
+        let ital = align_italics_to_markdown(&norm, &tokens);
+        assert_eq!(ital, "We studied *Mus musculus* and 11-*cis* and UAS-*lacZ*.");
     }
 
     #[test]

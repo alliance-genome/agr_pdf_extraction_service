@@ -1,7 +1,7 @@
 [Unit]
 Description=PDFX v2 Rust API & Job Coordinator
-After=network-online.target pdfx-nvme.service pdfx-env.service pdfx-worker@8081.service pdfx-worker@8082.service pdfx-worker@8083.service
-Wants=network-online.target pdfx-worker@8081.service pdfx-worker@8082.service pdfx-worker@8083.service
+After=network-online.target pdfx-nvme.service pdfx-env.service pdfx-worker@8081.service pdfx-worker@8082.service
+Wants=network-online.target pdfx-worker@8081.service pdfx-worker@8082.service
 Requires=pdfx-nvme.service pdfx-env.service
 
 [Service]
