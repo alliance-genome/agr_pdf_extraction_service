@@ -263,6 +263,7 @@ impl Database for MockDb {
         &self,
         process_id: Uuid,
         generation: i32,
+        refund_attempt: bool,
     ) -> anyhow::Result<bool> {
         let mut g = self.inner.lock().unwrap();
         let Some(job) = g.jobs.get_mut(&process_id) else {
@@ -273,7 +274,9 @@ impl Database for MockDb {
         }
         job.state = "queued".into();
         job.generation += 1;
-        job.attempts = (job.attempts - 1).max(0);
+        if refund_attempt {
+            job.attempts = (job.attempts - 1).max(0);
+        }
         job.claimed_by = None;
         if let Some(run) = g.runs.get_mut(&process_id) {
             run.db_status = "queued".into();
@@ -603,7 +606,7 @@ async fn health_gates_on_worker_warmup_and_matches_ai_curation_contract() {
     assert_eq!(cold.status(), StatusCode::SERVICE_UNAVAILABLE);
 
     // 3. Once warm, /health returns 200 with agr_ai_curation required fields
-    state.worker_ready.store(true, Ordering::Release);
+    state.set_worker_ready(true);
     let warm = app
         .clone()
         .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
@@ -629,7 +632,7 @@ async fn health_gates_on_worker_warmup_and_matches_ai_curation_contract() {
 #[tokio::test]
 async fn auth_guard_rejects_missing_header_and_deep_health_verifies_it() {
     let (state, _, _, _tmp) = test_harness(false, 50);
-    state.worker_ready.store(true, Ordering::Release);
+    state.set_worker_ready(true);
     let app = build_router(state);
 
     let unauth = app
@@ -676,7 +679,7 @@ async fn auth_guard_rejects_missing_header_and_deep_health_verifies_it() {
 #[tokio::test]
 async fn pre_body_413_and_429_and_bad_pdf_magic_abort_s3_upload() {
     let (state, _db, store, _tmp) = test_harness(true, 0); // max_queued_jobs = 0 -> immediate 429
-    state.worker_ready.store(true, Ordering::Release);
+    state.set_worker_ready(true);
     let app = build_router(Arc::clone(&state));
 
     // Oversized Content-Length -> pre-body 413 with Connection: close
@@ -715,7 +718,7 @@ async fn pre_body_413_and_429_and_bad_pdf_magic_abort_s3_upload() {
 
     // Non-PDF file -> 400 and S3 multipart upload aborted
     let (state2, _, store2, _tmp2) = test_harness(true, 50);
-    state2.worker_ready.store(true, Ordering::Release);
+    state2.set_worker_ready(true);
     let app2 = build_router(state2);
     let body = multipart_pdf_body("BOUND", b"NOT A PDF AT ALL", &[("methods", "grobid,marker")]);
     let bad = app2
@@ -737,7 +740,7 @@ async fn pre_body_413_and_429_and_bad_pdf_magic_abort_s3_upload() {
 #[tokio::test]
 async fn end_to_end_ai_curation_submission_execution_downloads_and_images() {
     let (state, db, store, _tmp) = test_harness(true, 50);
-    state.worker_ready.store(true, Ordering::Release);
+    state.set_worker_ready(true);
     let app = build_router(Arc::clone(&state));
 
     // Submit with exact agr_ai_curation default: methods="grobid,marker", merge="true", extract_images="true"
@@ -911,7 +914,7 @@ async fn end_to_end_ai_curation_submission_execution_downloads_and_images() {
 #[tokio::test]
 async fn cancel_queued_job_returns_202_and_historical_v1_rows_preserve_fields() {
     let (state, db, _store, _tmp) = test_harness(true, 50);
-    state.worker_ready.store(true, Ordering::Release);
+    state.set_worker_ready(true);
     let app = build_router(state);
 
     // Submit queued job and cancel immediately -> 202
@@ -1015,7 +1018,7 @@ async fn pg_options_and_cancel_empty_json_and_unauth_extract_order() {
 
     // 2. Unauthenticated non-multipart POST /extract returns 401 (never 400)
     let (auth_state, _, _, _tmp0) = test_harness(false, 50);
-    auth_state.worker_ready.store(true, Ordering::Release);
+    auth_state.set_worker_ready(true);
     let auth_app = build_router(auth_state);
     let unauth_extract = auth_app
         .oneshot(
@@ -1032,7 +1035,7 @@ async fn pg_options_and_cancel_empty_json_and_unauth_extract_order() {
 
     // 3. POST /cancel with uppercase UUID + Content-Type: application/json + empty body succeeds (202)
     let (state, _, store, _tmp) = test_harness(true, 50);
-    state.worker_ready.store(true, Ordering::Release);
+    state.set_worker_ready(true);
     let app = build_router(state);
     let body = multipart_pdf_body("B2", b"%PDF-1.4\n%%EOF\n", &[("methods", "docling")]);
     let sub = app
@@ -1102,7 +1105,25 @@ impl WorkerClient for UnavailableWorker {
         anyhow::bail!("worker down")
     }
     async fn extract(&self, _req: &WorkerExtractRequest) -> Result<WorkerExtractResponse, WorkerError> {
-        Err(WorkerError::Unavailable("worker restarted mid-job".into()))
+        Err(WorkerError::BusyOrUnready("worker warming up (503)".into()))
+    }
+    async fn cancel(&self, _process_id: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn force_restart(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+struct CrashingWorker;
+
+#[async_trait]
+impl WorkerClient for CrashingWorker {
+    async fn health(&self) -> anyhow::Result<WorkerHealthResponse> {
+        anyhow::bail!("worker crashed")
+    }
+    async fn extract(&self, _req: &WorkerExtractRequest) -> Result<WorkerExtractResponse, WorkerError> {
+        Err(WorkerError::Crashed("OOM killed mid-extraction".into()))
     }
     async fn cancel(&self, _process_id: &str) -> anyhow::Result<()> {
         Ok(())
@@ -1275,5 +1296,187 @@ async fn symlink_escape_from_worker_is_rejected_before_s3_upload() {
             .keys()
             .all(|k| !k.ends_with("/docling.md"))
     );
+}
+
+struct BarrierWorker {
+    barrier: Arc<tokio::sync::Barrier>,
+    cancelled_ids: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl WorkerClient for BarrierWorker {
+    async fn health(&self) -> anyhow::Result<WorkerHealthResponse> {
+        MockWorker.health().await
+    }
+
+    async fn extract(&self, req: &WorkerExtractRequest) -> Result<WorkerExtractResponse, WorkerError> {
+        // Both worker slots MUST enter `extract` concurrently to pass this barrier!
+        tokio::time::timeout(std::time::Duration::from_secs(5), self.barrier.wait())
+            .await
+            .map_err(|_| WorkerError::ExtractionFailed("jobs did not execute in parallel".into()))?;
+        MockWorker.extract(req).await
+    }
+
+    async fn cancel(&self, process_id: &str) -> anyhow::Result<()> {
+        self.cancelled_ids.lock().unwrap().push(process_id.to_string());
+        Ok(())
+    }
+
+    async fn force_restart(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn dual_worker_slots_execute_two_jobs_truly_in_parallel_and_survive_single_slot_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::from_env().unwrap();
+    cfg.auth_disabled = true;
+    cfg.min_free_scratch_bytes = 1024;
+    cfg.scratch_dir = tmp.path().to_path_buf();
+    cfg.instance_id = "i-test-dual".into();
+
+    let db = Arc::new(MockDb::new());
+    let store = Arc::new(MockStore::new());
+    let auth = Arc::new(CognitoAuth::from_config(&cfg));
+    let scratch = Arc::new(ScratchManager::new(cfg.scratch_dir.clone(), cfg.min_free_scratch_bytes).unwrap());
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let cancel_a = Arc::new(Mutex::new(Vec::new()));
+    let cancel_b = Arc::new(Mutex::new(Vec::new()));
+    let workers: Vec<Arc<dyn WorkerClient>> = vec![
+        Arc::new(BarrierWorker { barrier: Arc::clone(&barrier), cancelled_ids: Arc::clone(&cancel_a) }),
+        Arc::new(BarrierWorker { barrier: Arc::clone(&barrier), cancelled_ids: Arc::clone(&cancel_b) }),
+    ];
+
+    let state = AppState::with_workers(cfg, auth, db.clone(), store.clone(), workers, scratch);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    crate::scheduler::spawn_background_loops(Arc::clone(&state), shutdown_rx);
+    let app = build_router(Arc::clone(&state));
+
+    // Wait briefly for Loop 1 health poller to mark both worker slots ready.
+    for _ in 0..20 {
+        if state.ready_worker_count() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(state.worker_count(), 2);
+    assert_eq!(state.ready_worker_count(), 2);
+
+    // Submit 2 PDFs simultaneously -> both slots must meet at the 2-way barrier and succeed!
+    let mut pids = Vec::new();
+    for tag in ["P1", "P2"] {
+        let body = multipart_pdf_body(tag, b"%PDF-1.7\n%%EOF\n", &[("methods", "docling")]);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/extract")
+                    .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={tag}"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        pids.push(Uuid::parse_str(json_body(resp).await["process_id"].as_str().unwrap()).unwrap());
+    }
+
+    for _ in 0..80 {
+        let done = pids
+            .iter()
+            .all(|pid| db.inner.lock().unwrap().runs.get(pid).map(|r| r.db_status.as_str()) == Some("succeeded"));
+        if done {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for pid in &pids {
+        assert_eq!(db.lookup_run(*pid).await.unwrap().unwrap().db_status, "succeeded");
+    }
+
+    // Metrics must report 2 worker slots and summed RSS (2 * 1200.0 = 2400.0 MiB)
+    let m_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/api/v1/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let mj = json_body(m_resp).await;
+    assert_eq!(mj["worker_slots_total"], 2);
+    assert_eq!(mj["worker_slots_ready"], 2);
+    assert_eq!(mj["worker_rss_mb"], 2400.0);
+
+    // If slot 0 drops out while local_busy, host remains healthy AND ec2="ready" (not busy!) via idle slot 1!
+    state.workers[0].ready.store(false, Ordering::Release);
+    state.workers[0].local_busy.store(true, Ordering::Release);
+    state.refresh_aggregate_worker_ready();
+    assert!(state.is_worker_ready());
+    let h_resp = app
+        .oneshot(Request::builder().uri("/api/v1/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(h_resp.status(), StatusCode::OK);
+    let hj = json_body(h_resp).await;
+    assert_eq!(hj["status"], "healthy");
+    assert_eq!(hj["ec2"], "ready");
+    assert_eq!(hj["gpu_busy"], false);
+    assert_eq!(hj["worker_slots_ready"], 1);
+    state.workers[0].local_busy.store(false, Ordering::Release);
+
+    let _ = shutdown_tx.send(true);
+}
+
+#[tokio::test]
+async fn worker_crash_mid_extraction_is_bounded_by_max_job_attempts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = AppConfig::from_env().unwrap();
+    cfg.auth_disabled = true;
+    cfg.max_job_attempts = 2;
+    cfg.min_free_scratch_bytes = 1024;
+    cfg.scratch_dir = tmp.path().to_path_buf();
+    cfg.instance_id = "i-test-crash".into();
+
+    let db = Arc::new(MockDb::new());
+    let store = Arc::new(MockStore::new());
+    let auth = Arc::new(CognitoAuth::from_config(&cfg));
+    let scratch = Arc::new(ScratchManager::new(cfg.scratch_dir.clone(), cfg.min_free_scratch_bytes).unwrap());
+    let state = AppState::new(cfg, auth, db.clone(), store.clone(), Arc::new(CrashingWorker), scratch);
+    state.set_worker_ready(true);
+    let app = build_router(Arc::clone(&state));
+
+    let body = multipart_pdf_body("CR1", b"%PDF-1.7\n%%EOF\n", &[("methods", "docling")]);
+    let sub = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/extract")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=CR1")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pid_str = json_body(sub).await["process_id"].as_str().unwrap().to_string();
+    let pid = Uuid::parse_str(&pid_str).unwrap();
+    let upload_key = format!("pdfx-proxy-queue/payloads/v2/{pid_str}.pdf");
+
+    // Attempt 1 crashes -> re-queued WITHOUT refunding attempt (attempts stays 1) and keeps S3 upload!
+    let claim1 = db.claim_next_job("i-test-crash", 600, 2).await.unwrap().unwrap();
+    assert_eq!(claim1.attempts, 1);
+    execute_claimed_job(&state, claim1).await;
+    assert_eq!(db.lookup_run(pid).await.unwrap().unwrap().db_status, "queued");
+    assert_eq!(db.inner.lock().unwrap().jobs.get(&pid).unwrap().attempts, 1);
+    assert!(store.objects.lock().unwrap().contains_key(&upload_key));
+
+    // Attempt 2 crashes -> reaches max_job_attempts (2) -> terminal failed ("worker_crashed") and cleans S3 upload!
+    let claim2 = db.claim_next_job("i-test-crash", 600, 2).await.unwrap().unwrap();
+    assert_eq!(claim2.attempts, 2);
+    execute_claimed_job(&state, claim2).await;
+    let run = db.lookup_run(pid).await.unwrap().unwrap();
+    assert_eq!(run.db_status, "failed");
+    assert_eq!(run.error_code.as_deref(), Some("worker_crashed"));
+    assert!(!store.objects.lock().unwrap().contains_key(&upload_key));
 }
 

@@ -169,10 +169,17 @@ class DoclingV2Engine:
         return self._digital_converter
 
     def _maybe_release_memory(self, *, used_ocr: bool) -> None:
-        if used_ocr and rss_mb() > self.ocr_unload_rss_mb:
-            logger.info("Unloading lazy RapidOCR converters (RSS=%.1f MiB)", rss_mb())
+        current_rss = rss_mb()
+        if current_rss > self.ocr_unload_rss_mb:
+            logger.info(
+                "Unloading lazy secondary Docling converters (RSS=%.1f MiB > %.1f MiB, used_ocr=%s)",
+                current_rss,
+                self.ocr_unload_rss_mb,
+                used_ocr,
+            )
             self._ocr_converter = None
             self._ocr_images_converter = None
+            self._digital_images_converter = None
         gc.collect()
         if self.cuda_available:
             try:

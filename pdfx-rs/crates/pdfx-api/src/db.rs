@@ -244,6 +244,7 @@ pub trait Database: Send + Sync {
         &self,
         process_id: Uuid,
         generation: i32,
+        refund_attempt: bool,
     ) -> anyhow::Result<bool>;
     async fn request_cancel(&self, process_id: Uuid, reason: &str) -> anyhow::Result<CancelOutcome>;
     async fn reap_stale_jobs(
@@ -763,6 +764,7 @@ impl Database for PostgresDatabase {
         &self,
         process_id: Uuid,
         generation: i32,
+        refund_attempt: bool,
     ) -> anyhow::Result<bool> {
         let mut tx = self.pool.begin().await?;
 
@@ -771,7 +773,7 @@ impl Database for PostgresDatabase {
             UPDATE pdfx_v2_job
             SET state = 'queued',
                 generation = generation + 1,
-                attempts = GREATEST(attempts - 1, 0),
+                attempts = CASE WHEN $3 THEN GREATEST(attempts - 1, 0) ELSE attempts END,
                 claimed_by = NULL,
                 heartbeat_at = NULL,
                 progress_json = jsonb_build_object(
@@ -788,6 +790,7 @@ impl Database for PostgresDatabase {
         )
         .bind(process_id)
         .bind(generation)
+        .bind(refund_attempt)
         .execute(&mut *tx)
         .await?
         .rows_affected();

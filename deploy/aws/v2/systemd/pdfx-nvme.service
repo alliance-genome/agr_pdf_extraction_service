@@ -2,7 +2,7 @@
 Description=Mount ephemeral NVMe scratch storage for PDFX v2
 DefaultDependencies=no
 After=local-fs.target
-Before=pdfx-worker.service pdfx-api.service
+Before=pdfx-worker@8081.service pdfx-worker@8082.service pdfx-api.service
 
 [Service]
 Type=oneshot

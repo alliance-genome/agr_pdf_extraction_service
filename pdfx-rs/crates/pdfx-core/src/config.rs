@@ -41,8 +41,10 @@ pub struct AppConfig {
     pub max_job_attempts: i32,
     pub status_error_message_max_chars: usize,
     pub worker_base_url: String,
+    pub worker_base_urls: Vec<String>,
     pub worker_cancel_grace_seconds: u64,
     pub worker_restart_command: Option<String>,
+    pub worker_restart_commands: Vec<Option<String>>,
     pub allow_cpu_dev: bool,
 
     // Sentry
@@ -100,12 +102,53 @@ impl AppConfig {
         let healthcheck_bearer_token = env_nonempty("HEALTHCHECK_BEARER_TOKEN")
             .or_else(|| env_nonempty("CANARY_BEARER_TOKEN"));
 
+        let worker_base_url = env_nonempty("WORKER_BASE_URL")
+            .unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
+            .trim_end_matches('/')
+            .to_string();
+        let worker_base_urls: Vec<String> = match env_nonempty("WORKER_BASE_URLS") {
+            Some(csv) => {
+                let parsed: Vec<String> = csv
+                    .split(',')
+                    .map(str::trim)
+                    .map(|s| s.trim_end_matches('/'))
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if parsed.is_empty() {
+                    vec![worker_base_url.clone()]
+                } else {
+                    parsed
+                }
+            }
+            None => vec![worker_base_url.clone()],
+        };
+        let worker_restart_command = env_nonempty("WORKER_RESTART_COMMAND");
+        let mut worker_restart_commands: Vec<Option<String>> =
+            match env_nonempty("WORKER_RESTART_COMMANDS") {
+                Some(raw) => raw
+                    .split(';')
+                    .map(|s| {
+                        let t = s.trim();
+                        if t.is_empty() {
+                            None
+                        } else {
+                            Some(t.to_string())
+                        }
+                    })
+                    .collect(),
+                None => vec![worker_restart_command.clone()],
+            };
+        while worker_restart_commands.len() < worker_base_urls.len() {
+            worker_restart_commands.push(None);
+        }
+
         Ok(Self {
             bind_addr: env_nonempty("PDFX_BIND_ADDR").unwrap_or_else(|| "0.0.0.0:8080".to_string()),
             instance_id,
             database_url,
             rds_ca_bundle_path,
-            db_pool_max_connections: env_parse("DB_POOL_MAX_CONNECTIONS", 10)?,
+            db_pool_max_connections: env_parse("DB_POOL_MAX_CONNECTIONS", 16)?,
             db_statement_timeout_ms: env_parse("DB_STATEMENT_TIMEOUT_MS", 5_000)?,
             aws_region: aws_region.clone(),
             artifact_s3_bucket,
@@ -134,12 +177,11 @@ impl AppConfig {
             heartbeat_stale_seconds: env_parse("HEARTBEAT_STALE_SECONDS", 120)?,
             max_job_attempts: env_parse("MAX_JOB_ATTEMPTS", 2)?,
             status_error_message_max_chars: env_parse("STATUS_ERROR_MESSAGE_MAX_CHARS", 4_000)?,
-            worker_base_url: env_nonempty("WORKER_BASE_URL")
-                .unwrap_or_else(|| "http://127.0.0.1:8081".to_string())
-                .trim_end_matches('/')
-                .to_string(),
+            worker_base_url: worker_base_urls[0].clone(),
+            worker_base_urls,
             worker_cancel_grace_seconds: env_parse("WORKER_CANCEL_GRACE_SECONDS", 15)?,
-            worker_restart_command: env_nonempty("WORKER_RESTART_COMMAND"),
+            worker_restart_command,
+            worker_restart_commands,
             allow_cpu_dev: env_bool("PDFX_ALLOW_CPU_DEV", false),
             sentry_enabled: env_bool("SENTRY_ENABLED", true),
             sentry_dsn: env_nonempty("SENTRY_DSN"),

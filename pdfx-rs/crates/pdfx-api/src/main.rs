@@ -9,7 +9,7 @@ use pdfx_api::s3::S3ArtifactStore;
 use pdfx_api::scheduler::spawn_background_loops;
 use pdfx_api::scratch::ScratchManager;
 use pdfx_api::state::AppState;
-use pdfx_api::worker::HttpWorkerClient;
+use pdfx_api::worker::{HttpWorkerClient, WorkerClient};
 use pdfx_core::config::AppConfig;
 use pdfx_core::sanitize::{sanitize_sentry_event, validate_dsn_scheme};
 use tokio::sync::watch;
@@ -30,7 +30,8 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(
         bind_addr = %config.bind_addr,
         instance_id = %config.instance_id,
-        worker_base_url = %config.worker_base_url,
+        worker_slots = config.worker_base_urls.len(),
+        worker_base_urls = ?config.worker_base_urls,
         "Starting pdfx-api v2"
     );
 
@@ -41,13 +42,25 @@ async fn main() -> anyhow::Result<()> {
         config.scratch_dir.clone(),
         config.min_free_scratch_bytes,
     )?);
-    let worker = Arc::new(HttpWorkerClient::new(
-        config.worker_base_url.clone(),
-        config.job_timeout_seconds,
-        config.worker_restart_command.clone(),
-    ));
+    let workers: Vec<Arc<dyn WorkerClient>> = config
+        .worker_base_urls
+        .iter()
+        .enumerate()
+        .map(|(idx, url)| {
+            let restart_cmd = config
+                .worker_restart_commands
+                .get(idx)
+                .cloned()
+                .flatten();
+            Arc::new(HttpWorkerClient::new(
+                url.clone(),
+                config.job_timeout_seconds,
+                restart_cmd,
+            )) as Arc<dyn WorkerClient>
+        })
+        .collect();
 
-    let state = AppState::new(config.clone(), auth, db, store, worker, scratch);
+    let state = AppState::with_workers(config.clone(), auth, db, store, workers, scratch);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     spawn_background_loops(Arc::clone(&state), shutdown_rx);
 

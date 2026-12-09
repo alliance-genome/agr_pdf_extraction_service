@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::db::ClaimedJob;
-use crate::state::AppState;
+use crate::state::{AppState, WorkerSlot};
 use crate::worker::WorkerError;
 
 const EXTRACTED_IMAGE_S3_TAGS: &str = "pdfx-artifact-type=extracted-image&pdfx-retention=temporary";
@@ -32,26 +32,40 @@ fn capture_sentry_failure(process_id: &str, stage: &str, generation: i32) {
 /// 1. Worker readiness & health poller (gates `/api/v1/health` until GPU warmup succeeds).
 /// 2. Advisory-locked stale job reaper (every 15s).
 /// 3. Job claim + execute + generation-fenced publish loop.
-pub fn spawn_background_loops(state: Arc<AppState>, mut shutdown_rx: watch::Receiver<bool>) {
-    // Loop 1: Worker health poller
+pub fn spawn_background_loops(state: Arc<AppState>, shutdown_rx: watch::Receiver<bool>) {
+    // Loop 1: Worker health poller (polls all local worker slots concurrently)
     {
         let st = Arc::clone(&state);
         let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                match st.worker.health().await {
-                    Ok(h) => {
-                        let ready = h.ready && (h.cuda_available || st.config.allow_cpu_dev);
-                        st.set_worker_ready(ready);
-                        st.worker_busy.store(h.busy, Ordering::Release);
-                        *st.last_worker_health.write().await = Some(h);
-                    }
-                    Err(err) => {
-                        st.set_worker_ready(false);
-                        st.worker_busy.store(false, Ordering::Release);
-                        tracing::debug!(error = %err, "pdfx-worker health poll failed");
-                    }
-                }
+                let futs: Vec<_> = st
+                    .workers
+                    .iter()
+                    .map(|slot| {
+                        let slot = Arc::clone(slot);
+                        let allow_cpu = st.config.allow_cpu_dev;
+                        async move {
+                            match slot.client.health().await {
+                                Ok(h) => {
+                                    let ready = h.ready && (h.cuda_available || allow_cpu);
+                                    slot.ready.store(ready, Ordering::Release);
+                                    slot.remote_busy.store(h.busy, Ordering::Release);
+                                    *slot.last_health.write().await = Some(h);
+                                }
+                                Err(err) => {
+                                    slot.ready.store(false, Ordering::Release);
+                                    slot.remote_busy.store(false, Ordering::Release);
+                                    *slot.last_health.write().await = None;
+                                    tracing::debug!(worker = %slot.id, error = %err, "pdfx-worker health poll failed");
+                                }
+                            }
+                        }
+                    })
+                    .collect();
+                let _ = futures_util::future::join_all(futs).await;
+                st.refresh_aggregate_worker_ready();
+
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(3)) => {}
                     _ = rx.changed() => {
@@ -91,7 +105,7 @@ pub fn spawn_background_loops(state: Arc<AppState>, mut shutdown_rx: watch::Rece
                         "Reaped stale pdfx_v2_job rows"
                     );
                     if report.requeued > 0 {
-                        st.work_notify.notify_one();
+                        st.work_notify.notify_waiters();
                     }
                 }
                 tokio::select! {
@@ -106,22 +120,30 @@ pub fn spawn_background_loops(state: Arc<AppState>, mut shutdown_rx: watch::Rece
         });
     }
 
-    // Loop 3: Job scheduler / executor
-    {
+    // Loop 3: Job scheduler / executor — one independent concurrent loop per local WorkerSlot.
+    // PostgreSQL `FOR UPDATE SKIP LOCKED` guarantees distinct slots never claim the same job.
+    for (slot_idx, slot) in state.workers.iter().cloned().enumerate() {
         let st = Arc::clone(&state);
+        let mut rx = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if *shutdown_rx.borrow() || !st.is_accepting() {
-                    tracing::info!("Scheduler stopping job claims due to shutdown/drain");
+                if *rx.borrow() || !st.is_accepting() {
+                    tracing::info!(worker = %slot.id, "Scheduler slot stopping job claims due to shutdown/drain");
                     break;
                 }
 
-                if !st.is_worker_ready() || st.is_worker_busy() {
+                if !slot.is_ready() || slot.is_busy() {
                     tokio::select! {
                         _ = tokio::time::sleep(Duration::from_secs(1)) => continue,
-                        _ = shutdown_rx.changed() => break,
+                        _ = rx.changed() => break,
                     }
                 }
+
+                // Register wakeup interest BEFORE querying the DB so a concurrent enqueue
+                // calling `notify_waiters()` during `claim_next_job()` is never missed.
+                let notified = st.work_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
 
                 match st
                     .db
@@ -133,24 +155,31 @@ pub fn spawn_background_loops(state: Arc<AppState>, mut shutdown_rx: watch::Rece
                     .await
                 {
                     Ok(Some(job)) => {
-                        execute_claimed_job(&st, job).await;
+                        let needs_backoff =
+                            execute_claimed_job_on_slot(&st, &slot, slot_idx, job).await;
+                        if needs_backoff {
+                            tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                                _ = rx.changed() => break,
+                            }
+                        }
                     }
                     Ok(None) => {
                         tokio::select! {
-                            _ = st.work_notify.notified() => {}
+                            _ = notified => {}
                             _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                            _ = shutdown_rx.changed() => {
-                                if *shutdown_rx.borrow() {
+                            _ = rx.changed() => {
+                                if *rx.borrow() {
                                     break;
                                 }
                             }
                         }
                     }
                     Err(err) => {
-                        tracing::error!(error = %err, "Failed to claim next pdfx_v2_job");
+                        tracing::error!(worker = %slot.id, error = %err, "Failed to claim next pdfx_v2_job");
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                            _ = shutdown_rx.changed() => break,
+                            _ = rx.changed() => break,
                         }
                     }
                 }
@@ -160,18 +189,26 @@ pub fn spawn_background_loops(state: Arc<AppState>, mut shutdown_rx: watch::Rece
 }
 
 pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
+    let slot = Arc::clone(&state.workers[0]);
+    let _ = execute_claimed_job_on_slot(state, &slot, 0, job).await;
+}
+
+/// Executes a claimed job on `slot`. Returns `true` if Loop 3 should pause briefly (backoff)
+/// after `ActiveJobGuard` has already been dropped.
+pub async fn execute_claimed_job_on_slot(
+    state: &Arc<AppState>,
+    slot: &Arc<WorkerSlot>,
+    slot_idx: usize,
+    job: ClaimedJob,
+) -> bool {
     let process_id = job.process_id;
     let process_id_str = process_id.to_string();
     let generation = job.generation;
 
-    state.local_active_jobs.fetch_add(1, Ordering::AcqRel);
-    state.mark_work_activity();
-
-    let _guard = ActiveJobGuard {
-        state: Arc::clone(state),
-    };
+    let guard = ActiveJobGuard::enter(state, slot, slot_idx, process_id, generation);
 
     tracing::info!(
+        worker = %slot.id,
         process_id = %process_id_str,
         generation,
         attempts = job.attempts,
@@ -192,7 +229,7 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                     None,
                 )
                 .await;
-            return;
+            return false;
         }
     };
 
@@ -236,7 +273,7 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                     None,
                 )
                 .await;
-            return;
+            return false;
         }
     }
 
@@ -252,7 +289,7 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                 None,
             )
             .await;
-        return;
+        return false;
     }
 
     let requested_methods: Vec<String> = job
@@ -285,7 +322,7 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
     };
 
     // Run worker extraction concurrently with periodic DB heartbeat & cross-instance cancel watch.
-    let worker_fut = state.worker.extract(&worker_req);
+    let worker_fut = slot.client.extract(&worker_req);
     tokio::pin!(worker_fut);
 
     let timeout = tokio::time::sleep(Duration::from_secs(state.config.job_timeout_seconds));
@@ -303,11 +340,12 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                 break res;
             }
             _ = &mut timeout => {
-                tracing::error!(process_id = %process_id_str, generation, "Job exceeded JOB_TIMEOUT_SECONDS; restarting worker");
+                tracing::error!(worker = %slot.id, process_id = %process_id_str, generation, "Job exceeded JOB_TIMEOUT_SECONDS; restarting worker slot");
                 capture_sentry_failure(&process_id_str, "extraction", generation);
-                state.set_worker_ready(false);
-                let _ = state.worker.cancel(&process_id_str).await;
-                let _ = state.worker.force_restart().await;
+                slot.ready.store(false, Ordering::Release);
+                state.refresh_aggregate_worker_ready();
+                let _ = slot.client.cancel(&process_id_str).await;
+                let _ = slot.client.force_restart().await;
                 let failed = state
                     .db
                     .complete_job_failed(
@@ -335,11 +373,11 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                 if finalized {
                     let _ = state.store.delete_queue_object(&job.upload_s3_key).await;
                 }
-                return;
+                return false;
             }
             _ = hb_interval.tick() => {
                 let (stage, pct) = {
-                    let h = state.last_worker_health.read().await;
+                    let h = slot.last_health.read().await;
                     match h.as_ref() {
                         Some(wh) if wh.active_process_id.as_deref() == Some(process_id_str.as_str()) => (
                             wh.active_stage.clone().unwrap_or_else(|| "extracting".into()),
@@ -352,19 +390,20 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                 match state.db.heartbeat_job(process_id, generation, &stage, pct).await {
                     Ok(true) => {
                         if !cancel_sent {
-                            tracing::info!(process_id = %process_id_str, generation, "Cancel requested; signalling worker");
+                            tracing::info!(worker = %slot.id, process_id = %process_id_str, generation, "Cancel requested; signalling worker slot");
                             cancel_sent = true;
                             cancel_deadline = Some(
                                 tokio::time::Instant::now()
                                     + Duration::from_secs(state.config.worker_cancel_grace_seconds),
                             );
-                            let _ = state.worker.cancel(&process_id_str).await;
+                            let _ = slot.client.cancel(&process_id_str).await;
                         } else if let Some(deadline) = cancel_deadline
                             && tokio::time::Instant::now() >= deadline
                         {
-                            tracing::warn!(process_id = %process_id_str, generation, "Worker ignored cancel past grace window; forcing restart");
-                            state.set_worker_ready(false);
-                            let _ = state.worker.force_restart().await;
+                            tracing::warn!(worker = %slot.id, process_id = %process_id_str, generation, "Worker slot ignored cancel past grace window; forcing restart");
+                            slot.ready.store(false, Ordering::Release);
+                            state.refresh_aggregate_worker_ready();
+                            let _ = slot.client.force_restart().await;
                             let finalized = state
                                 .db
                                 .complete_job_cancelled(
@@ -377,12 +416,12 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                             if finalized {
                                 let _ = state.store.delete_queue_object(&job.upload_s3_key).await;
                             }
-                            return;
+                            return false;
                         }
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        tracing::warn!(process_id = %process_id_str, error = %err, "Heartbeat DB error");
+                        tracing::warn!(worker = %slot.id, process_id = %process_id_str, error = %err, "Heartbeat DB error");
                     }
                 }
             }
@@ -398,7 +437,7 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
         if finalized {
             let _ = state.store.delete_queue_object(&job.upload_s3_key).await;
         }
-        return;
+        return false;
     }
 
     match worker_result {
@@ -449,19 +488,21 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                 }
             }
         }
-        Err(WorkerError::Unavailable(err_msg)) => {
-            // Transient worker crash, restart, or 409 busy: mark worker unready and release job
-            // back to queue WITHOUT deleting the durable S3 upload or failing the job!
+        Err(WorkerError::BusyOrUnready(err_msg)) => {
+            // Worker rejected job before starting work (HTTP 409/503 or connect refused):
+            // mark ONLY this slot unready and release job with an attempt refund!
             tracing::warn!(
+                worker = %slot.id,
                 process_id = %process_id_str,
                 generation,
                 error = %err_msg,
-                "Worker unavailable during extraction; re-queueing job without failing"
+                "Worker slot busy/unready before dispatch; re-queueing job with attempt refund"
             );
-            state.set_worker_ready(false);
+            slot.ready.store(false, Ordering::Release);
+            state.refresh_aggregate_worker_ready();
             let released = state
                 .db
-                .release_job_to_queue(process_id, generation)
+                .release_job_to_queue(process_id, generation, true)
                 .await
                 .unwrap_or(false);
             if !released {
@@ -474,7 +515,75 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
                     let _ = state.store.delete_queue_object(&job.upload_s3_key).await;
                 }
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            // Drop guard BEFORE waking peer slots so local_active_jobs & active_worker_slots are clean.
+            drop(guard);
+            if released {
+                state.work_notify.notify_waiters();
+            }
+            return true;
+        }
+        Err(WorkerError::Crashed(err_msg)) => {
+            // Worker died/OOM-killed mid-extraction: charge attempt against MAX_JOB_ATTEMPTS
+            // so a poison PDF cannot bounce between slots indefinitely!
+            tracing::error!(
+                worker = %slot.id,
+                process_id = %process_id_str,
+                generation,
+                attempts = job.attempts,
+                max_attempts = state.config.max_job_attempts,
+                error = %err_msg,
+                "Worker slot crashed mid-extraction"
+            );
+            slot.ready.store(false, Ordering::Release);
+            state.refresh_aggregate_worker_ready();
+            if job.attempts < state.config.max_job_attempts {
+                let released = state
+                    .db
+                    .release_job_to_queue(process_id, generation, false)
+                    .await
+                    .unwrap_or(false);
+                if !released {
+                    let cancelled = state
+                        .db
+                        .complete_job_cancelled(process_id, generation, "Cancelled by user request")
+                        .await
+                        .unwrap_or(false);
+                    if cancelled {
+                        let _ = state.store.delete_queue_object(&job.upload_s3_key).await;
+                    }
+                }
+                drop(guard);
+                if released {
+                    state.work_notify.notify_waiters();
+                }
+            } else {
+                let failed = state
+                    .db
+                    .complete_job_failed(
+                        process_id,
+                        generation,
+                        "worker_crashed",
+                        &format!("Worker crashed repeatedly during extraction: {err_msg}"),
+                        None,
+                    )
+                    .await
+                    .unwrap_or(false);
+                let finalized = if failed {
+                    capture_sentry_failure(&process_id_str, "extraction", generation);
+                    true
+                } else {
+                    state
+                        .db
+                        .complete_job_cancelled(process_id, generation, "Cancelled by user request")
+                        .await
+                        .unwrap_or(false)
+                };
+                if finalized {
+                    let _ = state.store.delete_queue_object(&job.upload_s3_key).await;
+                }
+                drop(guard);
+            }
+            return true;
         }
         Err(WorkerError::Cancelled) => {
             let finalized = state
@@ -542,6 +651,8 @@ pub async fn execute_claimed_job(state: &Arc<AppState>, job: ClaimedJob) {
             }
         }
     }
+    drop(guard);
+    false
 }
 
 /// Validates that `filename` is a strict basename and that the resolved path inside `output_dir`
@@ -818,11 +929,45 @@ async fn publish_and_commit_success(
 
 struct ActiveJobGuard {
     state: Arc<AppState>,
+    slot: Arc<WorkerSlot>,
+    slot_idx: usize,
+    process_id: uuid::Uuid,
+    generation: i32,
+}
+
+impl ActiveJobGuard {
+    fn enter(
+        state: &Arc<AppState>,
+        slot: &Arc<WorkerSlot>,
+        slot_idx: usize,
+        process_id: uuid::Uuid,
+        generation: i32,
+    ) -> Self {
+        slot.local_busy.store(true, Ordering::Release);
+        state.local_active_jobs.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut map) = state.active_worker_slots.lock() {
+            map.insert(process_id, (generation, slot_idx));
+        }
+        state.mark_work_activity();
+        Self {
+            state: Arc::clone(state),
+            slot: Arc::clone(slot),
+            slot_idx,
+            process_id,
+            generation,
+        }
+    }
 }
 
 impl Drop for ActiveJobGuard {
     fn drop(&mut self) {
+        self.slot.local_busy.store(false, Ordering::Release);
         self.state.local_active_jobs.fetch_sub(1, Ordering::AcqRel);
         self.state.mark_work_activity();
+        if let Ok(mut map) = self.state.active_worker_slots.lock()
+            && map.get(&self.process_id) == Some(&(self.generation, self.slot_idx))
+        {
+            map.remove(&self.process_id);
+        }
     }
 }

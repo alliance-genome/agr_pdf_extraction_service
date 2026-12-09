@@ -138,7 +138,7 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     let ever_ready = state.has_ever_been_ready();
     let accepting = state.is_accepting();
     let local_active = state.local_active_jobs.load(Ordering::Acquire);
-    let busy = local_active > 0 || q.running_count > 0;
+    let busy = state.all_ready_workers_busy();
 
     if !accepting {
         let body = json!({
@@ -212,6 +212,9 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         "gpu_healthy": true,
         "gpu_busy": busy,
         "gpu_accepting_submissions": db_ok,
+        "worker_slots_total": state.worker_count(),
+        "worker_slots_ready": state.ready_worker_count(),
+        "worker_slots_busy": state.busy_worker_count(),
         "queue_depth": q.queued_count,
         "queue_durable": true,
         "active_jobs": local_active,
@@ -275,13 +278,31 @@ async fn health_deep(State(state): State<Arc<AppState>>) -> Json<Value> {
     let summary = state.db.queue_summary().await.ok();
     let db_ok = ping_ok && summary.is_some();
     let q = summary.unwrap_or_default();
-    let worker_health = state.worker.health().await;
-    let (downstream_ok, downstream_status, downstream_error) = match worker_health {
-        Ok(wh) if wh.ready && (wh.cuda_available || state.config.allow_cpu_dev) => {
-            (true, Some(200), None)
+
+    let health_checks = futures_util::future::join_all(
+        state.workers.iter().map(|slot| slot.client.health()),
+    )
+    .await;
+    let mut ready_slots = 0usize;
+    let mut any_reachable = false;
+    for res in health_checks {
+        match res {
+            Ok(wh) if wh.ready && (wh.cuda_available || state.config.allow_cpu_dev) => {
+                any_reachable = true;
+                ready_slots += 1;
+            }
+            Ok(_) => {
+                any_reachable = true;
+            }
+            Err(_) => {}
         }
-        Ok(_) => (false, Some(503), Some("worker_not_ready".to_string())),
-        Err(_) => (false, None, Some("worker_unreachable".to_string())),
+    }
+    let (downstream_ok, downstream_status, downstream_error) = if ready_slots > 0 {
+        (true, Some(200), None)
+    } else if any_reachable {
+        (false, Some(503), Some("worker_not_ready".to_string()))
+    } else {
+        (false, None, Some("worker_unreachable".to_string()))
     };
 
     let deep_status = if auth_valid && db_ok && downstream_ok {
@@ -292,7 +313,7 @@ async fn health_deep(State(state): State<Arc<AppState>>) -> Json<Value> {
 
     let ec2_state = if !state.is_worker_ready() {
         "starting"
-    } else if state.local_active_jobs.load(Ordering::Acquire) > 0 || q.running_count > 0 {
+    } else if state.all_ready_workers_busy() {
         "busy"
     } else {
         "ready"
@@ -308,6 +329,8 @@ async fn health_deep(State(state): State<Arc<AppState>>) -> Json<Value> {
         "downstream_roundtrip_ok": downstream_ok && db_ok,
         "downstream_status_code": downstream_status,
         "downstream_error": downstream_error,
+        "worker_slots_total": state.worker_count(),
+        "worker_slots_ready": ready_slots,
         "queue_depth": q.queued_count,
         "queue_durable": true,
     }))
@@ -318,12 +341,7 @@ async fn health_deep(State(state): State<Arc<AppState>>) -> Json<Value> {
 async fn metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
     let q = state.db.queue_summary().await.unwrap_or_default();
     let scratch_free = state.scratch.available_bytes().unwrap_or(0);
-    let worker_rss_mb = state
-        .last_worker_health
-        .read()
-        .await
-        .as_ref()
-        .and_then(|h| h.rss_mb);
+    let worker_rss_mb = state.total_worker_rss_mb().await;
 
     Json(json!({
         "queue_depth": q.queued_count,
@@ -343,6 +361,9 @@ async fn metrics(State(state): State<Arc<AppState>>) -> Json<Value> {
         "scratch_reserved_bytes": state.scratch.reserved_bytes(),
         "worker_rss_mb": worker_rss_mb,
         "worker_ready": state.is_worker_ready(),
+        "worker_slots_total": state.worker_count(),
+        "worker_slots_ready": state.ready_worker_count(),
+        "worker_slots_busy": state.busy_worker_count(),
         "uptime_seconds": state.started_at.elapsed().as_secs(),
     }))
 }
@@ -371,7 +392,7 @@ async fn status(
     let ready = state.is_worker_ready();
     let state_str = if !ready {
         "starting"
-    } else if local_active > 0 || qs.running_count > 0 {
+    } else if state.all_ready_workers_busy() {
         "busy"
     } else {
         "ready"
@@ -402,7 +423,7 @@ async fn wake(
 
     let state_str = if !state.is_worker_ready() {
         "starting"
-    } else if state.local_active_jobs.load(Ordering::Acquire) > 0 {
+    } else if state.all_ready_workers_busy() {
         "busy"
     } else {
         "ready"
@@ -723,11 +744,11 @@ async fn submit_extraction(
         ));
     }
 
-    // Keep cached NVMe upload for immediate pickup by the local scheduler.
+    // Keep cached NVMe upload for immediate pickup by any idle local scheduler slot.
     file_cleanup.keep = true;
-    state.work_notify.notify_one();
+    state.work_notify.notify_waiters();
 
-    let busy = state.local_active_jobs.load(Ordering::Acquire) > 0;
+    let busy = state.all_ready_workers_busy();
     let state_str = if !state.is_worker_ready() {
         "starting"
     } else if busy {
@@ -877,7 +898,7 @@ async fn cancel_extraction(
             // If running on THIS instance, immediately signal local worker (otherwise the
             // owning instance picks up `cancel_requested_at` on its next 5s heartbeat!).
             if claimed_by.as_deref() == Some(state.config.instance_id.as_str()) {
-                let _ = state.worker.cancel(&canonical_id).await;
+                state.cancel_active_worker(process_id).await;
             }
             Ok((
                 StatusCode::ACCEPTED,

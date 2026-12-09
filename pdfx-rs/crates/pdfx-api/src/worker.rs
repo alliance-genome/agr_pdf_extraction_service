@@ -5,9 +5,12 @@ use pdfx_core::dto::{WorkerExtractRequest, WorkerExtractResponse, WorkerHealthRe
 
 #[derive(Debug, Clone)]
 pub enum WorkerError {
-    /// Worker process crashed, restarted, unreachable, or temporarily busy (HTTP 409/502/503/504).
-    /// Callers MUST re-queue the job without deleting the durable S3 upload.
-    Unavailable(String),
+    /// Worker explicitly rejected the job BEFORE starting work (HTTP 409 busy or 503 warming up).
+    /// Safe to re-queue with an attempt refund without deleting the durable S3 upload.
+    BusyOrUnready(String),
+    /// Worker crashed, OOM-killed, or disconnected mid-extraction (transport error or HTTP 502/504).
+    /// Must charge against `MAX_JOB_ATTEMPTS` so poison PDFs cannot loop infinitely.
+    Crashed(String),
     /// Worker cooperatively cancelled the job (HTTP 499).
     Cancelled,
     /// Worker returned a permanent extraction error (e.g., invalid/corrupt PDF or ABC gate failure).
@@ -17,7 +20,8 @@ pub enum WorkerError {
 impl std::fmt::Display for WorkerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WorkerError::Unavailable(msg) => write!(f, "worker unavailable: {msg}"),
+            WorkerError::BusyOrUnready(msg) => write!(f, "worker busy or unready: {msg}"),
+            WorkerError::Crashed(msg) => write!(f, "worker crashed mid-extraction: {msg}"),
             WorkerError::Cancelled => write!(f, "worker cancelled job"),
             WorkerError::ExtractionFailed(msg) => write!(f, "{msg}"),
         }
@@ -80,15 +84,29 @@ impl WorkerClient for HttpWorkerClient {
             .json(req)
             .send()
             .await
-            .map_err(|e| WorkerError::Unavailable(format!("worker transport error: {e}")))?;
+            .map_err(|e| {
+                // Connection refused before dispatch means the worker was not yet listening;
+                // mid-request disconnects/resets indicate an in-flight crash or OOM kill.
+                if e.is_connect() {
+                    WorkerError::BusyOrUnready(format!("worker connect failed: {e}"))
+                } else {
+                    WorkerError::Crashed(format!("worker transport error mid-extraction: {e}"))
+                }
+            })?;
 
         let status = resp.status();
         if status.as_u16() == 499 {
             return Err(WorkerError::Cancelled);
         }
-        if matches!(status.as_u16(), 409 | 502 | 503 | 504) {
+        if matches!(status.as_u16(), 409 | 503) {
             let body = resp.text().await.unwrap_or_default();
-            return Err(WorkerError::Unavailable(format!(
+            return Err(WorkerError::BusyOrUnready(format!(
+                "worker returned HTTP {status}: {body}"
+            )));
+        }
+        if matches!(status.as_u16(), 502 | 504) {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(WorkerError::Crashed(format!(
                 "worker returned HTTP {status}: {body}"
             )));
         }

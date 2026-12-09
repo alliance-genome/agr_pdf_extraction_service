@@ -63,10 +63,12 @@ def create_app(engine: DoclingV2Engine | None = None, *, skip_warmup: bool = Fal
         pdfx_pdf_bin = os.getenv("PDFX_PDF_BIN", "/usr/local/bin/pdfx-pdf")
         pdfium_lib = os.getenv("PDFIUM_LIB_PATH")
         allow_cpu = os.getenv("PDFX_ALLOW_CPU_DEV", "false").lower() in {"1", "true", "yes"}
+        ocr_unload_rss_mb = float(os.getenv("WORKER_OCR_UNLOAD_RSS_MB", "6500"))
         engine = DoclingV2Engine(
             pdfx_pdf_bin=pdfx_pdf_bin,
             pdfium_lib_path=pdfium_lib,
             allow_cpu_dev=allow_cpu,
+            ocr_unload_rss_mb=ocr_unload_rss_mb,
         )
 
     state = WorkerState(engine)
@@ -207,7 +209,7 @@ if __name__ == "__main__":
     host = os.getenv("WORKER_BIND_HOST", "127.0.0.1")
     port = int(os.getenv("WORKER_BIND_PORT", "8081"))
     uvicorn.run(
-        create_app(),
+        app if app is not None else create_app(),
         host=host,
         port=port,
         log_level=os.getenv("PDFX_LOG_LEVEL", "info").lower(),
