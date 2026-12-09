@@ -220,12 +220,17 @@ sample = (
     '<pdfxseg id="0"/>\n# PHYSIOLOGY\n\n'
     '<pdfxseg id="1"/>\n## Light-induced remodeling of the Drosophila phosphoproteome\n\n'
     '<pdfxseg id="2"/>\nLucas D. Kramer, Vikki M. Weake\n\n'
-    '<pdfxseg id="3"/>\nLight is an important environmental stimulus for vision and circadian entrainment. '
-    'Here we present a system-wide phosphoproteomics analysis in Drosophila showing widespread phosphorylation changes.\n\n'
-    '<pdfxseg id="4"/>\nKeywords: circadian rhythm; phosphoproteomics; *Drosophila*\n\n'
-    '<pdfxseg id="5"/>\n## INTRODUCTION\n'
+    '<pdfxseg id="3"/>\n## ABSTRACT\n\n'
+    '<pdfxseg id="4"/>\nLight is an important environmental stimulus for vision and circadian entrainment '
+    'across metazoans. Here we present a quantitative, system-wide phosphoproteomics analysis of the '
+    'Drosophila visual system comparing dark-adapted and light-exposed flies across multiple time points. '
+    'We identify hundreds of light-regulated phosphorylation events in phototransduction, synaptic vesicle '
+    'cycling, and cytoskeletal remodeling pathways, revealing previously uncharacterized kinase substrates '
+    'that dynamically coordinate retinal adaptation to changing illumination.\n\n'
+    '<pdfxseg id="5"/>\nKeywords: circadian rhythm; phosphoproteomics; *Drosophila*\n\n'
+    '<pdfxseg id="6"/>\n## INTRODUCTION\n'
 )
-segs = [MarkedSegment(seg_id=i, page_number=1, text="") for i in range(6)]
+segs = [MarkedSegment(seg_id=i, page_number=1, text="") for i in range(7)]
 out, receipt = classify_and_apply_frontmatter(
     sample,
     llm_base_url="http://127.0.0.1:8090",
@@ -236,9 +241,12 @@ print("Cold front-matter LLM warmup + smoke test:", receipt)
 assert receipt["status"] == "applied", receipt
 assert receipt["title_block_id"] == 1, receipt
 assert receipt["title_action"] == "hoisted_h1", receipt
-assert 3 in receipt["abstract_block_ids"], receipt
+assert receipt["keywords_block_id"] == 5, receipt
+assert receipt["keywords_action"] == "normalized", receipt
+assert receipt["abstract_action"] in ("normalized_heading", "inserted_heading"), receipt
 assert out.startswith('<pdfxseg id="1"/>\n# Light-induced remodeling'), out[:120]
-assert "## Abstract\n\nLight is an important" in out
+assert "## Abstract\n\n" in out
+assert "**Keywords:** circadian rhythm; phosphoproteomics; *Drosophila*" in out
 PY
 
 # Verify CUDA ComputeCache was actually populated and survives restart fast!
@@ -260,7 +268,10 @@ sample = (
     '<pdfxseg id="1"/>\n## Metabolic regulation of stem cell differentiation in Drosophila\n\n'
     '<pdfxseg id="2"/>\nJane Doe, John Smith\n\n'
     '<pdfxseg id="3"/>\n## SUMMARY\n\n'
-    '<pdfxseg id="4"/>\nCellular metabolism governs lineage decisions in adult stem cells.\n\n'
+    '<pdfxseg id="4"/>\nCellular metabolism governs lineage decisions in adult stem cells across tissues. '
+    'Using genetic perturbation and single-cell transcriptomics in Drosophila, we show that glycolytic flux '
+    'in somatic niche cells is required to maintain germline stem cell self-renewal and prevent premature '
+    'differentiation during aging.\n\n'
     '<pdfxseg id="5"/>\n## INTRODUCTION\n'
 )
 segs = [MarkedSegment(seg_id=i, page_number=1, text="") for i in range(6)]
