@@ -64,11 +64,19 @@ def create_app(engine: DoclingV2Engine | None = None, *, skip_warmup: bool = Fal
         pdfium_lib = os.getenv("PDFIUM_LIB_PATH")
         allow_cpu = os.getenv("PDFX_ALLOW_CPU_DEV", "false").lower() in {"1", "true", "yes"}
         ocr_unload_rss_mb = float(os.getenv("WORKER_OCR_UNLOAD_RSS_MB", "6500"))
+        frontmatter_llm_url = os.getenv("FRONTMATTER_LLM_URL", "").strip() or None
+        frontmatter_llm_model = os.getenv(
+            "FRONTMATTER_LLM_MODEL", "Ministral-3-3B-Instruct-2512"
+        ).strip()
+        frontmatter_llm_timeout = float(os.getenv("FRONTMATTER_LLM_TIMEOUT_SECONDS", "15"))
         engine = DoclingV2Engine(
             pdfx_pdf_bin=pdfx_pdf_bin,
             pdfium_lib_path=pdfium_lib,
             allow_cpu_dev=allow_cpu,
             ocr_unload_rss_mb=ocr_unload_rss_mb,
+            frontmatter_llm_url=frontmatter_llm_url,
+            frontmatter_llm_model=frontmatter_llm_model,
+            frontmatter_llm_timeout_seconds=frontmatter_llm_timeout,
         )
 
     state = WorkerState(engine)

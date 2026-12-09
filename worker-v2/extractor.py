@@ -33,6 +33,12 @@ from app.services.abc_markdown_policy import (  # noqa: E402
     hard_abc_validation_reasons,
 )
 from app.services.page_provenance import validate_merged_page_provenance_bytes  # noqa: E402
+from frontmatter import (  # noqa: E402
+    DEFAULT_MODEL_NAME as FRONTMATTER_DEFAULT_MODEL,
+    DEFAULT_TIMEOUT_SECONDS as FRONTMATTER_DEFAULT_TIMEOUT,
+    check_frontmatter_validation_regressions,
+    classify_and_apply_frontmatter,
+)
 from images import export_docling_pictures  # noqa: E402
 from provenance import (  # noqa: E402
     V2_MERGE_CONTRACT_ID,
@@ -57,11 +63,17 @@ class DoclingV2Engine:
         pdfium_lib_path: str | None = None,
         allow_cpu_dev: bool = False,
         ocr_unload_rss_mb: float = 6500.0,
+        frontmatter_llm_url: str | None = None,
+        frontmatter_llm_model: str = FRONTMATTER_DEFAULT_MODEL,
+        frontmatter_llm_timeout_seconds: float = FRONTMATTER_DEFAULT_TIMEOUT,
     ) -> None:
         self.pdfx_pdf_bin = pdfx_pdf_bin
         self.pdfium_lib_path = pdfium_lib_path
         self.allow_cpu_dev = allow_cpu_dev
         self.ocr_unload_rss_mb = ocr_unload_rss_mb
+        self.frontmatter_llm_url = (frontmatter_llm_url or "").strip() or None
+        self.frontmatter_llm_model = frontmatter_llm_model
+        self.frontmatter_llm_timeout_seconds = frontmatter_llm_timeout_seconds
 
         self.cuda_available = False
         self.device_name: str | None = None
@@ -344,6 +356,30 @@ class DoclingV2Engine:
                 marked_final_md = marked_out_path.read_text(encoding="utf-8")
 
                 check_cancel()
+                stage("frontmatter_classify", 80)
+
+                # Step 4b: Optional co-located small-LLM block-ID front-matter classification
+                # (hoists real H1 title & ensures ## Abstract while preserving verbatim text & <pdfxseg> sentinels).
+                def _validate_candidate(baseline_marked: str, candidate_marked: str) -> list[str]:
+                    baseline_clean, _ = strip_segments_with_spans(baseline_marked, segments)
+                    candidate_clean, _ = strip_segments_with_spans(candidate_marked, segments)
+                    return check_frontmatter_validation_regressions(
+                        baseline_clean,
+                        candidate_clean,
+                        hard_reasons_fn=hard_abc_validation_reasons,
+                        report_fn=abc_markdown_report,
+                    )
+
+                marked_final_md, frontmatter_info = classify_and_apply_frontmatter(
+                    marked_final_md,
+                    llm_base_url=self.frontmatter_llm_url,
+                    segments=segments,
+                    model_name=self.frontmatter_llm_model,
+                    timeout_seconds=self.frontmatter_llm_timeout_seconds,
+                    validate_fn=_validate_candidate,
+                )
+
+                check_cancel()
                 stage("seal_provenance", 85)
 
                 # Step 5: Strip <pdfxseg> sentinels and validate non-empty + Alliance Markdown hard gate
@@ -409,6 +445,7 @@ class DoclingV2Engine:
                     "pdf_sha256": pdf_sha256,
                     "prep": prep_info,
                     "italicizer": ital_info,
+                    "frontmatter_classifier": frontmatter_info,
                     "metrics": consensus_metrics,
                     "rss_mb": round(rss_mb(), 1),
                 }

@@ -214,10 +214,28 @@ pub fn normalize_h1_headings(markdown: &str) -> String {
 ///   (before any body section) to `## Abstract`.
 /// - Promotes an isolated front-matter all-caps `SUMMARY` or `ABSTRACT` paragraph line (after H1 and
 ///   before any body section, when no `## Abstract` exists yet) to `## Abstract`.
-/// - Normalizes case variants of standard back-matter H2 headings (`References`, `Acknowledgments`,
-///   `Funding`, `Author Notes`, `Competing Interests`, `Data Availability`, `Author Contributions`).
+/// - Normalizes case variants and unambiguous publisher synonyms of standard back-matter H2 headings
+///   (`References`, `Acknowledgments`, `Funding`, `Author Notes`, `Competing Interests`,
+///   `Data Availability`, `Author Contributions`), with a whole-document duplicate-target guard so
+///   an alias can never collide with or overwrite an existing canonical section.
 pub fn normalize_canonical_section_headings(markdown: &str) -> String {
     let lines: Vec<&str> = markdown.split_inclusive('\n').collect();
+
+    // First pass: count how many H2 headings resolve to each canonical back-matter target
+    // (counting both exact canonical headings and aliases) so an alias is only rewritten when
+    // it is the sole heading mapping to that canonical target in the document.
+    let mut backmatter_target_counts: std::collections::HashMap<&'static str, usize> =
+        std::collections::HashMap::new();
+    for &ln in &lines {
+        if let Some(caps) = H2_LINE.captures(ln) {
+            let raw_text = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+            let key = canonical_heading_key(raw_text);
+            if let Some((canon, _is_alias)) = match_backmatter_heading(&key) {
+                *backmatter_target_counts.entry(canon).or_insert(0) += 1;
+            }
+        }
+    }
+
     let mut out = String::with_capacity(markdown.len() + 32);
     let mut seen_h1 = false;
     let mut seen_body_heading = false;
@@ -249,35 +267,20 @@ pub fn normalize_canonical_section_headings(markdown: &str) -> String {
                     seen_abstract = true;
                     Some("Abstract")
                 }
-                "references" => {
-                    seen_body_heading = true;
-                    Some("References")
-                }
-                "acknowledgments" | "acknowledgements" => {
-                    seen_body_heading = true;
-                    Some("Acknowledgments")
-                }
-                "funding" => {
-                    seen_body_heading = true;
-                    Some("Funding")
-                }
-                "author notes" => {
-                    seen_body_heading = true;
-                    Some("Author Notes")
-                }
-                "competing interests" => {
-                    seen_body_heading = true;
-                    Some("Competing Interests")
-                }
-                "data availability" => {
-                    seen_body_heading = true;
-                    Some("Data Availability")
-                }
-                "author contributions" => {
-                    seen_body_heading = true;
-                    Some("Author Contributions")
-                }
-                _ => None,
+                _ => match match_backmatter_heading(&key) {
+                    Some((canon, _is_alias)) => {
+                        seen_body_heading = true;
+                        let already_exact = raw_text.trim() == canon;
+                        if already_exact
+                            || backmatter_target_counts.get(canon).copied().unwrap_or(0) == 1
+                        {
+                            Some(canon)
+                        } else {
+                            None
+                        }
+                    }
+                    None => None,
+                },
             };
 
             if let Some(canon) = canonical {
@@ -310,6 +313,31 @@ pub fn normalize_canonical_section_headings(markdown: &str) -> String {
     out
 }
 
+/// Maps normalized H2 keys to `(canonical_heading, is_alias)`.
+///
+/// Exact canonical headings (`is_alias = false`) always normalize case; unambiguous publisher
+/// synonyms (`is_alias = true`) only rewrite when no duplicate target exists in the document.
+fn match_backmatter_heading(key: &str) -> Option<(&'static str, bool)> {
+    match key {
+        "references" => Some(("References", false)),
+        "acknowledgments" | "acknowledgements" => Some(("Acknowledgments", false)),
+        "funding" => Some(("Funding", false)),
+        "author notes" => Some(("Author Notes", false)),
+        "competing interests" => Some(("Competing Interests", false)),
+        "conflict of interest"
+        | "conflicts of interest"
+        | "conflict of interest statement"
+        | "conflicts of interest statement"
+        | "declaration of competing interest"
+        | "declaration of competing interests" => Some(("Competing Interests", true)),
+        "data availability" => Some(("Data Availability", false)),
+        "data availability statement" => Some(("Data Availability", true)),
+        "author contributions" => Some(("Author Contributions", false)),
+        "credit authorship contribution statement" => Some(("Author Contributions", true)),
+        _ => None,
+    }
+}
+
 fn split_line_ending(line: &str) -> (&str, &str) {
     if let Some(s) = line.strip_suffix("\r\n") {
         (s, "\r\n")
@@ -321,7 +349,8 @@ fn split_line_ending(line: &str) -> (&str, &str) {
 }
 
 fn canonical_heading_key(raw: &str) -> String {
-    let trimmed = raw.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | ':'));
+    let trimmed =
+        raw.trim_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | ':' | '.'));
     let tokens: Vec<&str> = trimmed.split_whitespace().collect();
     // Collapse Elsevier-style letter-spaced small-caps headings like "A B S T R A C T"
     if tokens.len() >= 4 && tokens.iter().all(|t| t.len() == 1 && t.bytes().all(|b| b.is_ascii_alphabetic())) {
@@ -511,6 +540,22 @@ mod tests {
             normalize_canonical_section_headings(plos),
             "# Title\n\n## Abstract\n\nAbs.\n\n## Author summary\n\nPlain.\n"
         );
+
+        // Safe publisher back-matter aliases + trailing period trimming
+        let aliases = "# Title\n\n## Abstract.\n\nAbs.\n\n## CRediT authorship contribution statement\n\nRoles.\n\n## Conflicts of interest.\n\nNone.\n\n## Data availability statement\n\nZenodo.\n";
+        assert_eq!(
+            normalize_canonical_section_headings(aliases),
+            "# Title\n\n## Abstract\n\nAbs.\n\n## Author Contributions\n\nRoles.\n\n## Competing Interests\n\nNone.\n\n## Data Availability\n\nZenodo.\n"
+        );
+
+        // Collision guard: never rewrite any non-exact heading (alias or dotted/cased variant)
+        // when a canonical target (or second matching heading) already exists in the document.
+        let collision = "# Title\n\n## Data Availability\n\nMain.\n\n## Data Availability.\n\nDotted.\n\n## Data availability statement\n\nExtra.\n\n## Conflict of interest\n\nA.\n\n## Declaration of competing interest\n\nB.\n";
+        assert_eq!(normalize_canonical_section_headings(collision), collision);
+
+        // Out-of-scope / ambiguous headings remain untouched
+        let untouched = "# Title\n\n## Supplementary Materials\n\nS1.\n\n## Code availability\n\nGitHub.\n\n## Declarations\n\nD.\n\n## REFERENCES AND NOTES\n\n1. Ref.\n";
+        assert_eq!(normalize_canonical_section_headings(untouched), untouched);
     }
 
     #[test]

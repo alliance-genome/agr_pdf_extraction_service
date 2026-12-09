@@ -1,6 +1,7 @@
 [Unit]
 Description=PDFX v2 Lean Docling GPU Worker (port %i, localhost-only, unprivileged)
-After=network.target pdfx-nvme.service pdfx-imds-block.service
+After=network.target pdfx-nvme.service pdfx-imds-block.service pdfx-frontmatter-llm.service
+Wants=pdfx-frontmatter-llm.service
 Requires=pdfx-nvme.service pdfx-imds-block.service
 
 [Service]
@@ -24,6 +25,9 @@ Environment=WORKER_OCR_UNLOAD_RSS_MB=4200
 Environment=PDFX_PDF_BIN=/opt/pdfx/bin/pdfx-pdf
 Environment=PDFIUM_LIB_PATH=/opt/pdfx/lib/libpdfium.so
 Environment=PDFX_WARMUP_PDF=/opt/pdfx/fixtures/test-sample.pdf
+Environment=FRONTMATTER_LLM_URL=http://127.0.0.1:8090
+Environment=FRONTMATTER_LLM_MODEL=Ministral-3-3B-Instruct-2512
+Environment=FRONTMATTER_LLM_TIMEOUT_SECONDS=15
 Environment=WORKER_BIND_HOST=127.0.0.1
 Environment=WORKER_BIND_PORT=%i
 ExecStart=/opt/pdfx/venv/bin/python /opt/pdfx/worker-v2/main.py
