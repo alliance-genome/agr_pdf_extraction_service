@@ -138,10 +138,11 @@ bash -n deploy/aws/v2/scripts/load_ssm_env.sh
 git diff --check
 ```
 
-### Worker Environment Variables (`worker-v2/`)
+### Service & Worker Environment Variables (`pdfx-api` & `worker-v2/`)
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `MAX_CONTENT_LENGTH` | `500 MiB` | Backend upload limit |
 | `PDFX_PDF_BIN` | `/usr/local/bin/pdfx-pdf` | Path to compiled `pdfx-pdf` binary |
 | `PDFIUM_LIB_PATH` | unset | Path to Apache-2.0 `libpdfium.so` |
 | `PDFX_ALLOW_CPU_DEV` | `false` | Allow CPU-only local dev without CUDA |
