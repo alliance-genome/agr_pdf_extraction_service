@@ -1,310 +1,204 @@
-# AGR PDF Extraction Service
+# AGR PDF Extraction Service (PDFX v2)
 
-PDFX turns scientific PDFs into Alliance Markdown. It runs GROBID, Docling,
-and Marker independently, preserves each extractor's native result, and builds
-one merged document from exact source-backed spans.
+PDFX converts scientific PDFs into validated Alliance Markdown with exact
+page-level provenance, preserved gene/species italics, rotated-table recovery,
+and figure PNG exports — running 100% self-hosted on a single always-on GPU host
+with **$0.00 external LLM cost** and `/api/v1/*` extraction/download API
+compatibility (retired v1 endpoints `/api/v1/config` and `/api/v1/extractions`
+intentionally return `404`).
 
-The model is a selector, never an author: PDFX gives it numbered paths that
-already exist in extractor output, receives integer choices, and performs the
-byte assembly itself. No model response can insert publication text.
+## Architecture (v2)
 
-## Architecture
+PDFX v2 runs co-located on an always-on `g4dn.xlarge` (NVIDIA Tesla T4, 16 GiB
+VRAM, 125 GB ephemeral NVMe) behind the shared `agr-services` ALB
+(`https://pdfx.alliancegenome.org`):
 
-- The always-on Fargate proxy accepts PDFs, durably queues uploads in S3, and
-  wakes the GPU backend Auto Scaling Group.
-- The GPU EC2 backend runs nginx, Flask/Gunicorn, Celery, Redis, PostgreSQL,
-  GROBID, Docling, and Marker with Docker Compose.
-- The proxy replays queued work only after the backend and Marker worker report
-  ready.
-- Backend submission stores the PDF and a durable PostgreSQL pipeline record.
-  A dispatcher feeds a preloaded solo GPU extraction worker and bounded CPU
-  finalizers. Immutable S3 checkpoints let extraction overlap merge work without
-  changing the scientific pipeline. Database ownership fences duplicate tasks.
-- Completed artifacts and audit logs are stored in S3. The GPU backend returns
-  to zero desired capacity when idle.
+1. **`pdfx-api` (Rust Axum, `pdfx-rs/crates/pdfx-api`)**
+   - Serves all public `/api/v1/*` routes: Cognito JWT authentication and
+     pre-body `401`/`413`/`429` guards protect submission, status, cancel, and
+     download routes, while `/api/v1/health*` and `/api/v1/metrics` are
+     unauthenticated operational probes.
+   - Streams up to 500 MiB uploads concurrently to ephemeral NVMe scratch and
+     durable S3 queue storage.
+   - Coordinates durable job scheduling, heartbeats, cross-instance cancellation,
+     and fenced generation-scoped S3 artifact publication via shared RDS
+     PostgreSQL (`pdfx_v2_job` + shared `extraction_run`, retaining read-only
+     access to all historical v1 runs).
+2. **`pdfx-worker@8081` & `pdfx-worker@8082` (Python FastAPI, `worker-v2/`)**
+   - Two isolated localhost-only Docling 2.156 (`TableFormerMode.ACCURATE`, GPU)
+     worker slots with lazy RapidOCR fallback for scanned PDFs and native figure
+     PNG export.
+   - Run as unprivileged `pdfx-worker` with zero AWS/DB credentials and EC2 IMDS
+     blocked via `iptables`.
+3. **`pdfx-pdf` (Rust + Apache-2.0 PDFium, `pdfx-rs/crates/pdfx-pdf`)**
+   - `prep`: scan detection + deterministic 90°/270° landscape table auto-rotation.
+   - `italicize` / `normalize`:
+     - Pre-italicization soft-hyphen cleanup (strips redundant `-\u00ad` pairs
+       such as `Dcp-1` / `TurboID-based` and fuses safe typographic
+       `<word>\u00ad <word>` line-wrap splits).
+     - Context-anchored, superscript-aware PDF glyph-layer italic restoration
+       (preserving separate adjacent gene spans like `*dpp*, *wg*` while leaving
+       upright protein names un-italicized).
+     - Alliance Markdown hygiene (`S01`/`S02` H1 hygiene, canonical H2 section
+       headings for `Abstract`/`References`/`Acknowledgments`/back-matter plus
+       collision-guarded publisher synonyms such as `Conflict of Interest`,
+       `Declaration of Interests`, `Data Availability Statement`,
+       `Data and Code Availability`, and `CRediT authorship contribution statement`,
+       `S07` pipe-table separators, `S09` trailing newline).
+4. **`pdfx-frontmatter-llm` (`llama.cpp` + `Ministral-3-3B-Instruct-2512` `Q4_K_M`, Apache-2.0)**
+   - Single shared localhost-only (`127.0.0.1:8090`, `-ngl 99 -c 16384 -np 2`)
+     `llama-server` daemon running under unprivileged `pdfx-worker` with IMDS
+     blocked, read-only root-owned weights, pre-warmed CUDA PTX JIT cache
+     (`/opt/pdfx/models/cache/llama-cuda`), zero external API calls, and >9 GiB
+     VRAM headroom alongside both Docling workers.
+   - **Selector, never author:** receives only structurally selected page 1–2
+     front-matter block previews (via Docling segment provenance, capped at 27
+     blocks) and returns strict GBNF JSON-schema block IDs (`title_block_id`,
+     `abstract_heading_id`, `abstract_block_ids`, `keywords_block_id`).
+   - Deterministic code applies only structural Markdown markers: hoists the
+     real article title (and its immediate author byline) to line 1 as `# `
+     (keeping pre-title banners verbatim below it with original page provenance
+     so `read_markdown().title` and `doc.authors` are populated), normalizes
+     explicit keyword lines prefix-only to canonical `**Keywords:** ...`
+     (preserving author values and delimiters verbatim), relabels existing
+     canonical abstract/summary headings to `## Abstract`, and inserts
+     `## Abstract` above unheaded abstracts when a clean `##` or `**Keywords:**`
+     boundary terminates the selection. Fails open cleanly if the daemon is
+     disabled, unavailable, returns malformed output, or introduces any
+     validation error or warning.
+5. **Alliance Markdown & Page Provenance Sealing**
+   - Every output is validated against `agr-abc-document-parsers==1.7.2`
+     (`S01`–`S09`) and sealed with byte-exact `merged-page-provenance-v1`
+     (`page_provenance.json`, verified against `validate_merged_page_provenance_bytes`).
 
-See [the staged pipeline and Sentry guide](docs/staged-pipeline.md) for
-ownership, recovery, limits, observability and rollout requirements.
+### Systemd Topology on `pdfx-v2-host`
 
-See [deploy/aws/pdfx.md](deploy/aws/pdfx.md) for the AWS runbook.
-
-## Extraction contract
-
-Each requested extractor is independent. A job continues when one or two
-extractors fail as long as at least one produces a complete, usable artifact.
-The result reports both `available_extractors` and `failed_extractors`.
-
-Native artifacts are committed manifest-last and bind:
-
-- the source PDF digest;
-- the exact Markdown bytes and digest;
-- the extractor-native bytes and digest;
-- the extractor name and pinned package version;
-- page-coverage evidence when the native format can prove it.
-
-The native formats are:
-
-| Extractor | Markdown source | Native evidence |
+| Unit | User | Purpose |
 |---|---|---|
-| GROBID | Official Alliance TEI-to-Markdown converter | TEI XML |
-| Docling | `DocumentConverter` Markdown export | Docling JSON |
-| Marker | Marker Markdown renderer | Marker JSON renderer output |
-
-Runtime package pins live in [requirements.txt](requirements.txt). Change the
-adapter, native-artifact contract, package pin, and tests together.
-
-GROBID TEI does not currently provide a reliable complete page inventory to
-this adapter. Its manifest records page coverage as unavailable, so a
-GROBID-baseline delivery is labeled `failsafe` rather than `qualified`.
-
-## Sparse source delivery
-
-When no source passes the complete-paper checks, the delivery fallback prefers
-an artifact with non-heading Markdown units over a heading-only artifact, then
-compares source size and unit count. This preserves short text such as `Rosa26`
-when another extractor emits only `## References`. The rule uses Markdown
-structure, not gene names, heading vocabulary, or scientific interpretation.
-Heading-only sources remain deliverable when no body-bearing source is available;
-genuine reference entries remain source content. Completion and byte-safety
-checks still apply before a source can be selected.
-
-These deliveries retain `merge_quality=baseline_fallback`. When page coverage
-is unverified, they retain `delivery_assurance=unverified_failsafe`; verified
-page-coverage evidence keeps its existing assurance classification. Their receipt records
-`baseline_selection_relaxation=unverified_body_preferred_source`; preserving
-available text does not establish that extraction is scientifically complete.
-This relaxed baseline also carries `qualification_outcome=failsafe` with the
-reason `baseline_structure_unverified`, even when page coverage is verified.
-
-## Source-backed merge
-
-The merger has one runtime implementation:
-
-1. Validate completed source artifacts and choose a structurally complete
-   baseline.
-2. Align source structural units and construct bounded executable paths.
-3. Reject paths that lose baseline coverage, overlap source scope, introduce
-   unsafe Unicode, or increase repeated content beyond every source.
-4. Resolve exact agreements in the application.
-5. Ask Terra to choose a numbered path for ordinary unresolved regions.
-6. Ask Sol to choose a numbered path for protected-payload and skeleton
-   conflicts, or after a typed Terra invalid response, refusal, or timeout.
-   Requests remain individually bounded, but there is no per-job Sol-region
-   quota that can silently skip otherwise valid work.
-7. Assemble only exact source bytes, preserve source-backed italics, and
-   normalize the terminal newline.
-8. Validate the exact output with the pinned Alliance parser and its actual
-   downstream reader, then commit the output, metrics, audit, and manifest.
-
-If a selection call fails or no path is safe, the verified complete baseline
-span is retained. This is the delivery safety property of the one merge
-implementation; it is not an alternate merger or an old compatibility path.
-The whole job fails only when no extractor produces nonempty structurally and
-byte-safe source text. If a complete source has an Alliance heading or table
-structure error, the same renderer changes only the required structural
-markers, preserves the source-backed publication text, and labels unresolved
-selection or coverage evidence as `failsafe`; it is never mislabeled
-`qualified`.
-
-### Alliance Markdown
-
-PDFX validates the exact merged bytes with
-`agr-abc-document-parsers==1.7.2`. It does not ask a model to repair headings or
-rewrite prose, and it does not run a normalizing emitter over arbitrary
-extractor content. Validator and downstream-reader receipts are bound to the
-output SHA-256 in merge metrics and the commit manifest.
-
-Italics are publication data. When aligned sources show an unambiguous
-formatting-only omission, PDFX copies the complete italic-bearing span from the
-source artifact and records the exact byte provenance. It never synthesizes
-emphasis markers around model-authored text.
-
-### Duplicate-content protection
-
-Alternative paths must preserve monotonic, non-overlapping source scope. A
-narrow scope-spill guard rejects obvious passage movement from neighboring
-regions. After assembly, paragraph and token-shingle diagnostics reject any
-output repetition beyond the maximum observed in the source artifacts; the
-provenance validator also forbids reusing one source occurrence.
-
-## Model policy
-
-Every reachable model route is fixed to the GPT-5.6 series:
-
-| Role | Model | Reasoning | Purpose |
-|---|---|---|---|
-| `source_selection` | `gpt-5.6-terra` | medium | Ordinary numbered source-path choices |
-| `hard_selection` | `gpt-5.6-sol` | high | Bounded hard-region choice |
-| `image_text_review` | `gpt-5.6-luna` | medium | Text-only image artifact metadata review |
-
-Startup rejects a missing, older, cross-role, or incorrectly tiered model.
-Selection responses contain only the request digest, region IDs, and integer
-choices. OpenAI calls are bounded by `LLM_OPENAI_TIMEOUT_SECONDS` and
-`LLM_OPENAI_MAX_RETRIES`.
-
-After text merge, independent page-provenance requests run with bounded
-parallelism (`PAGE_PROVENANCE_LLM_CONCURRENCY`, default 4). Set it to 1 for
-serial execution or lower it to reduce provider rate-limit pressure. GPU
-extraction remains serial. Requests retain their existing input, model,
-validation, and deterministic fallback rules; receipts are collected in batch
-order. The scheduler stops admitting requests when the existing job recovery
-budget expires and drains admitted calls before finalizing usage and artifacts.
-Draining does not cancel provider requests; keep provider timeout/retry settings
-compatible with the finalization reserve and task soft/hard deadlines.
-Separate `text_merge` and `page_resolution` audit events, plus
-`merge_phase_timings` in consensus metrics, expose phase duration, page batch
-counts, concurrency, and outcomes. The outer `llm_merge` duration still includes
-both phases and artifact persistence.
+| `pdfx-nvme.service` | `root` | Formats/mounts ephemeral NVMe at `/var/lib/pdfx/scratch` |
+| `pdfx-imds-block.service` | `root` | Blocks EC2 IMDS (IPv4 + IPv6) for `pdfx-worker` UID |
+| `pdfx-env.service` | `root` | Fetches allowlisted non-secret SSM params + RDS DSN (`0600`) |
+| `pdfx-frontmatter-llm.service` | `pdfx-worker` | Shared local `Ministral-3-3B-Instruct-2512` `llama-server` (`127.0.0.1:8090`) |
+| `pdfx-worker@8081.service`, `pdfx-worker@8082.service` | `pdfx-worker` | Two isolated Docling 2.156 GPU extraction workers |
+| `pdfx-api.service` | `pdfx-api` | Public Rust HTTP API & PostgreSQL/S3 job coordinator (`:8080`) |
 
 ## REST API
-
-Swagger UI is served at `/docs`; the OpenAPI document is at `/openapi.yaml`.
 
 Typical flow:
 
 ```bash
-curl -X POST https://HOST/api/v1/extract \
+curl -X POST https://pdfx.alliancegenome.org/api/v1/extract \
   -H "Authorization: Bearer $PDFX_TOKEN" \
   -F "file=@paper.pdf" \
-  -F 'methods=["grobid","docling","marker"]' \
   -F "merge=true"
 
 curl -H "Authorization: Bearer $PDFX_TOKEN" \
-  https://HOST/api/v1/extract/PROCESS_ID
+  https://pdfx.alliancegenome.org/api/v1/extract/PROCESS_ID
 
 curl -H "Authorization: Bearer $PDFX_TOKEN" \
-  https://HOST/api/v1/extract/PROCESS_ID/download/merged
+  https://pdfx.alliancegenome.org/api/v1/extract/PROCESS_ID/download/merged
 ```
 
-Important endpoints:
+Endpoints:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/v1/health` | Shallow service health |
-| `GET` | `/api/v1/health?deep=true` | Dependency and backend readiness |
-| `GET` | `/api/v1/config` | Exact merge contract and model routes |
-| `POST` | `/api/v1/extract` | Submit a PDF |
-| `GET` | `/api/v1/extract/{process_id}` | Poll status and progress |
-| `POST` | `/api/v1/extract/{process_id}/cancel` | Cancel active work |
-| `GET` | `/api/v1/extract/{process_id}/download/{method}` | Download verified output |
-| `GET` | `/api/v1/extract/{process_id}/logs` | Obtain an audit-log URL |
-| `GET` | `/api/v1/extract/{process_id}/artifacts/urls` | Obtain artifact URLs |
+| `GET` | `/api/v1/health` | Shallow service + GPU worker slot health |
+| `GET` | `/api/v1/health/live` | Liveness probe |
+| `GET` | `/api/v1/health/deep` | Dependency (auth config, PostgreSQL, and worker slot) readiness |
+| `GET` | `/api/v1/status` | Authenticated queue & idle status |
+| `GET` | `/api/v1/metrics` | Service metrics |
+| `POST` | `/api/v1/wake` | Compatibility wake endpoint (immediate ready on always-on v2) |
+| `POST` | `/api/v1/extract` | Submit a PDF (up to 500 MiB) |
+| `GET` | `/api/v1/extract/{process_id}` | Poll job status and stage progress |
+| `POST` | `/api/v1/extract/{process_id}/cancel` | Cancel queued or active job |
+| `GET` | `/api/v1/extract/{process_id}/download/{method}` | Download `merged`, `page_provenance`, or historical v1 outputs |
+| `GET` | `/api/v1/extract/{process_id}/images` | List extracted figure images |
+| `GET` | `/api/v1/extract/{process_id}/images/urls` | Presigned URLs for extracted images |
+| `GET` | `/api/v1/extract/{process_id}/images/{filename}` | Download a specific figure PNG |
+| `GET` | `/api/v1/extract/{process_id}/artifacts` | List durable S3 artifacts |
+| `GET` | `/api/v1/extract/{process_id}/artifacts/urls` | Presigned URLs for artifacts |
+| `GET` | `/api/v1/extract/{process_id}/logs` | Audit log URL (`audit.json` / `run.ndjson`) |
 
-Merged downloads are served from a locally verified bundle or the exact durable
-S3 artifact uploaded during finalization. A merge job is not marked successful
-unless that durable upload succeeds, so a completed job does not depend on the
-GPU host's local cache remaining present.
+## Development & Validation
 
-## Configuration
-
-Copy `.env.example` to `.env`. Secrets belong in local environment files,
-SSM, or ECS secret injection and must never be committed.
-
-Key settings:
-
-| Variable | Default | Meaning |
-|---|---:|---|
-| `OPENAI_API_KEY` | empty | Enables model selection and image review |
-| `SOURCE_SELECTION_MODEL` | `gpt-5.6-terra` | Ordinary source selector |
-| `SOURCE_SELECTION_REASONING` | `medium` | Required Terra reasoning |
-| `HARD_SELECTION_MODEL` | `gpt-5.6-sol` | Hard-region selector |
-| `HARD_SELECTION_REASONING` | `high` | Required Sol reasoning |
-| `IMAGE_TEXT_REVIEW_MODEL` | `gpt-5.6-luna` | Image metadata reviewer |
-| `IMAGE_TEXT_REVIEW_REASONING` | `medium` | Required Luna reasoning |
-| `LLM_OPENAI_TIMEOUT_SECONDS` | `180` | Per-call timeout |
-| `PAGE_PROVENANCE_LLM_CONCURRENCY` | `4` | Positive maximum simultaneous page-resolution requests per PDF; 1 restores serial scheduling |
-| `LLM_OPENAI_MAX_RETRIES` | `1` | OpenAI client retries, maximum 2 |
-| `LLM_COST_ALERT_USD_PER_JOB` | `2.0` | Non-blocking per-job cost warning threshold |
-| `TASK_SOFT_TIME_LIMIT_SECONDS` | `1800` | Overall Celery soft deadline |
-| `TASK_HARD_TIME_LIMIT_SECONDS` | `2100` | Overall Celery hard deadline |
-| `EXTRACTION_FINALIZATION_RESERVE_SECONDS` | `300` | Recovery stops to preserve finalization time |
-| `SUBMISSION_CLAIM_STALE_SECONDS` | `120` | Age at which a crashed pre-Celery-publish ownership claim may be reclaimed by the same stable process ID |
-| `TERMINAL_STATE_RETRY_DELAY_SECONDS` | `30` | Delay before redelivering completed work whose required terminal RDS transition could not be committed |
-| `TASK_REJECT_ON_WORKER_LOST` | `true` | Requeue late-ack work when its worker process disappears so the stable process ID can take over after advisory-lock release |
-| `MAX_CONTENT_LENGTH` | `500 MiB` | Backend upload limit |
-| `PDFX_MARKER_READY_FILE` | cache path | Worker-process Marker readiness receipt |
-
-Terminal-state redelivery is intentionally fail-closed rather than count-limited:
-the stable task keeps its input and retries at the configured delay until RDS
-records a first-writer-wins terminal state. A task never acknowledges completion
-while its authoritative row is still active.
-
-## Development and validation
-
-The backend image carries the production dependency set. Focus tests carefully
-because both backend and proxy expose an `app` package.
+Run the v2 Rust, worker, and IaC test suites locally (no AWS or GPU required):
 
 ```bash
-python3 -m pytest -q proxy/tests
-python3 -m pytest -q tests/test_aws_pdfx_stack.py
-bash -n deploy/deploy.sh
-bash -n deploy/aws/deploy_idle_guard.sh
-python3 -m py_compile deploy/aws/lambda/pdfx_idle_guard.py
-python3 -m compileall -q proxy/app
+# Rust API, core, and PDFium/normalization crates
+(cd pdfx-rs && cargo test)
+
+# Python worker-v2 and CloudFormation security tests (use repo virtualenv for test_worker_v2.py)
+pytest -q worker-v2/tests tests/test_aws_pdfx_v2_stack.py
+# Or in a minimal Python env without legacy v1 dependencies:
+python3 -m pytest -q worker-v2/tests/test_frontmatter.py tests/test_aws_pdfx_v2_stack.py
+
+# Shell syntax and diff hygiene
+bash -n deploy/aws/v2/ami/provision_v2.sh
+bash -n deploy/aws/v2/scripts/load_ssm_env.sh
 git diff --check
 ```
 
-For backend application tests, run `python -m pytest -q tests` in the pinned
-backend image or an environment installed from `requirements.txt`.
+### Service & Worker Environment Variables (`pdfx-api` & `worker-v2/`)
 
-The [Tests workflow](.github/workflows/tests.yml) runs separate backend and proxy
-jobs on every pull request and push to `main`. Both use Python 3.11 and a fresh
-PostgreSQL 16 service migrated to head. This includes the dispatcher concurrency,
-recovery, deadline and fencing tests, the proxy's real database query, API and
-scientific merge regressions, and Sentry privacy/error handling. Jobs need no
-AWS, Sentry or provider credentials and retain JUnit results as artifacts.
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_CONTENT_LENGTH` | `500 MiB` | Backend upload limit |
+| `PDFX_PDF_BIN` | `/usr/local/bin/pdfx-pdf` | Path to compiled `pdfx-pdf` binary |
+| `PDFIUM_LIB_PATH` | unset | Path to Apache-2.0 `libpdfium.so` |
+| `PDFX_ALLOW_CPU_DEV` | `false` | Allow CPU-only local dev without CUDA |
+| `WORKER_OCR_UNLOAD_RSS_MB` | `6500` (`4200` in prod systemd) | RSS threshold to unload lazy RapidOCR/image converters |
+| `FRONTMATTER_LLM_URL` | empty (`http://127.0.0.1:8090` in prod) | Local `llama-server` base URL; unset disables front-matter LLM |
+| `FRONTMATTER_LLM_MODEL` | `Ministral-3-3B-Instruct-2512` | Model label sent in `/v1/chat/completions` & recorded in `audit.json` |
+| `FRONTMATTER_LLM_TIMEOUT_SECONDS` | `15` | Per-paper timeout before fail-open to Docling headings |
 
-For the same lightweight environment locally (Python 3.11, Bash and `zip`):
+## AMI Build & Zero-Downtime Deployment
 
-```bash
-bash scripts/testing/install_test_dependencies.sh
-# Point both URLs at a disposable PostgreSQL database, never production.
-export DATABASE_URL=postgresql://pdfx:pdfx-ci-only@127.0.0.1:5432/pdfx_test
-export PDFX_TEST_DATABASE_URL="$DATABASE_URL"
-python -m alembic upgrade head
-python -m pytest -q -ra tests --ignore=tests/services/test_marker_service.py
-python -m pytest -q -ra proxy/tests
-```
+1. **Bake immutable GPU AMI (`deploy/aws/v2/ami/pdfx-v2.pkr.hcl`):**
+   - Compiles release `pdfx-api` and `pdfx-pdf`, installs pinned Apache-2.0
+     `libpdfium.so`, PyTorch CUDA + Docling 2.156 + RapidOCR, SHA-256-verified
+     `llama.cpp` (`b13101`) CUDA 12.8 binaries, and SHA-256-verified
+     `Ministral-3-3B-Instruct-2512-Q4_K_M.gguf` (Apache-2.0).
+   - Runs live GPU warmup smoke tests for Docling digital extraction, RapidOCR
+     scanned extraction, and the `Ministral-3-3B` front-matter classifier
+     (including baking and restart-verifying the CUDA PTX ComputeCache at
+     `/opt/pdfx/models/cache/llama-cuda`) before snapshotting the AMI.
 
-The installer applies runtime version constraints to `requirements-test.txt`, but omits
-Marker, Docling and model weights. The Marker service module is explicitly
-excluded because it imports that stack at collection; the real Docling renderer
-check skips when Docling is absent. Optional ignored local fixtures can also
-skip. These checks do not replace full dependency-image tests or real GPU/OCR
-validation. PostgreSQL tests must run in CI rather than skip for a missing URL.
+   ```bash
+   cd deploy/aws/v2/ami
+   packer init pdfx-v2.pkr.hcl
+   packer build -var "git_sha=$(git rev-parse --short HEAD)" -var "subnet_id=<public-subnet-id>" pdfx-v2.pkr.hcl
+   ```
 
-## Deployment
-
-Proxy deployments update the ECS task definition through
-`proxy/deploy/deploy.sh`. Backend deployments use a prebuilt immutable GPU
-image through `deploy/deploy.sh`; production Compose must run code baked into
-that image, not a source bind mount.
-
-Do not stop or replace a production backend while jobs are active unless the
-operator explicitly authorizes an interrupting hotfix. After deployment,
-verify the exact image tag, CUDA in the worker container, Marker readiness, an
-end-to-end extraction, queue drain, and return to cost-safe idle capacity.
+2. **Roll out with zero downtime (`pdfx-v2-staging` / `pdfx-v2-asg`):**
+   - Update the CloudFormation `AmiId` parameter (`UsePreviousTemplate=True`, all
+     other params `UsePreviousValue=True`).
+   - Run an ASG rolling Instance Refresh with `MinHealthyPercentage=100` and
+     `MaxHealthyPercentage=200`. On boot, `pdfx-frontmatter-llm.service` waits
+     for `llama-server` `/health` (`ExecStartPost`) before workers start, and
+     ALB ELB health checks verify Docling worker readiness (`/api/v1/health`)
+     before draining and terminating the prior instance (ordinary extraction
+     still fails open if `llama-server` is ever unavailable).
 
 ## Security
 
 - Never commit PDFs, credentials, tokens, private host details, account IDs,
   SSH key paths, or raw secure parameter values.
-- Keep host access notes in ignored files such as `SSH_ACCESS.md`.
-- Prefer IAM roles, SSM, and ECS secret injection over copied environment
-  values.
+- `pdfx-v2-stack.yaml` enforces IMDSv2 (`HttpTokens: required`, hop limit 1),
+  ALB-only `:8080` ingress, least-privilege IAM with explicit `Deny` on legacy
+  v1 OpenAI/migration secrets, and UID-scoped `iptables` IMDS blocking on
+  `pdfx-worker` (covering both Docling workers and `pdfx-frontmatter-llm`).
+- Sentry reporting uses allowlisted scrubbing (`pdfx_observability.py` /
+  `pdfx-core/src/sanitize.rs`) with `send_default_pii=False`.
 
-## Backend database driver contract
+## Legacy v1 Reference
 
-Backend requirements constrain SQLAlchemy to `>=2.0,<2.1` and install
-`psycopg2-binary`. SQLAlchemy 2.1 changes the driver selected by plain
-`postgresql://` URLs to Psycopg 3; upgrading requires a deliberate driver and
-connection-configuration migration. This release preserves the existing Psycopg
-2 application and Alembic contract, including externally supplied URLs.
-
-Both backend Dockerfiles run `deploy/check_database_driver.py` before image
-publication. It constructs application and migration engines for plain and
-explicit Psycopg 2 URLs without opening a database connection. A missing or
-unexpected driver fails the image build before starting a GPU AMI bake.
+Legacy v1 backend/proxy source (`app/`, `proxy/`, `celery_app.py`,
+`deploy/aws/pdfx.md`, `docs/staged-pipeline.md`) remains in the repository for
+historical reference and shared contracts (`app/services/abc_markdown_policy.py`,
+`app/services/page_provenance.py`). Production traffic is served exclusively by
+PDFX v2; historical v1 runs remain readable via `/api/v1/extract/{id}` and S3
+audit artifacts.
 
 ## License
 

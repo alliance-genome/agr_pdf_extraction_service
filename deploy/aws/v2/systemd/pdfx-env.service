@@ -1,0 +1,13 @@
+[Unit]
+Description=Fetch least-privilege SSM environment for PDFX v2 API
+After=network-online.target
+Wants=network-online.target
+Before=pdfx-api.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/pdfx/bin/load_ssm_env.sh
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+[Unit]
+Description=Mount ephemeral NVMe scratch storage for PDFX v2
+DefaultDependencies=no
+After=local-fs.target
+Before=pdfx-worker@8081.service pdfx-worker@8082.service pdfx-api.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/pdfx/bin/setup_nvme.sh
+
+[Install]
+WantedBy=multi-user.target

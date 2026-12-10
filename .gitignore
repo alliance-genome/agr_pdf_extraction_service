@@ -11,3 +11,4 @@ logs/
 deep_research/
 .collab/
 SSH_ACCESS.md
+pdfx-rs/target/
