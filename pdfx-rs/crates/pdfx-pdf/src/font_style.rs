@@ -13,7 +13,14 @@ static CAMEL_1: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([a-z])([A-Z])")
 static CAMEL_2: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([A-Z]+)([A-Z][a-z])").unwrap());
 static FONT_STYLE_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z]+").unwrap());
 static DELIMITED_ITALIC_SUFFIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\.(?:bi|i)(?:$|\+)").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)[.\-_](?:bi|i)(?:$|\+)").unwrap());
+static ADV_STYLE_ITALIC_SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^adv\S*[.\-_](?:r|l|m|b|s|sb|h|c|cn|rb|bl|uvbl)?(?:i|o)(?:$|\+)").unwrap()
+});
+static TEX_TEXT_ITALIC_FONT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^(?:cm(?:bx)?(?:ti|sl)|cmssi|cm(?:i|sl)tt|lm(?:r|bx|tt)(?:i|o)|lmssb?o)\d*$")
+        .unwrap()
+});
 static STYLE_DELIM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[-,_]").unwrap());
 static OLD_ITALIC_SCRIPT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\bold\s+italic\b").unwrap());
@@ -21,7 +28,7 @@ static OLD_ITALIC_SCRIPT: LazyLock<Regex> =
 fn is_explicit_italic_token(tok: &str) -> bool {
     matches!(
         tok,
-        "it" | "ita" | "ital" | "italic" | "italics" | "oblique" | "kursiv"
+        "it" | "ita" | "ital" | "italic" | "italics" | "obl" | "oblique" | "slanted" | "kursiv"
     )
 }
 
@@ -31,8 +38,10 @@ fn split_camel_and_clean(s: &str) -> String {
     OLD_ITALIC_SCRIPT.replace_all(&s2, " ").to_lowercase()
 }
 
-/// Recognize explicit PostScript-style italic/oblique name components and
-/// delimited publisher `.I` / `.BI` suffixes (e.g. `AdvOT7d6df7ab.I`, `AdvOT800a3eee.I+20`).
+/// Recognize explicit PostScript-style italic/oblique name components, delimited
+/// `.I`/`.BI`/`-i`/`-bi`/`_I` suffixes, `Adv*` publisher oblique/italic style codes
+/// (e.g. `AdvTimes-i`, `AdvMyriad_I`, `AdvPSUnv-LO`, `AdvPS-UVBLO`), and TeX
+/// Computer Modern / Latin Modern text-italic names (`CMTI10`, `CMSL10`, `LMRI10`).
 ///
 /// Explicitly avoids misclassifying script family names like `NotoSansOldItalic-Regular`.
 pub fn font_name_is_explicit_italic(font_name: &str) -> bool {
@@ -47,7 +56,10 @@ pub fn font_name_is_explicit_italic(font_name: &str) -> bool {
     {
         name = remainder;
     }
-    if DELIMITED_ITALIC_SUFFIX.is_match(name) {
+    if DELIMITED_ITALIC_SUFFIX.is_match(name)
+        || ADV_STYLE_ITALIC_SUFFIX.is_match(name)
+        || TEX_TEXT_ITALIC_FONT.is_match(name)
+    {
         return true;
     }
     if let Some(m) = STYLE_DELIM.find(name) {
@@ -98,6 +110,34 @@ mod tests {
         assert!(font_name_is_explicit_italic("AdvOT800a3eee.I+20"));
         assert!(font_name_is_explicit_italic("AdvOT45bf69de.BI"));
         assert!(font_name_is_explicit_italic("MinionPro-SemiboldIt"));
+        // Hyphen/underscore-delimited publisher italic/oblique fonts (Wiley/FEBS, Cell Press, Elsevier)
+        assert!(font_name_is_explicit_italic("MEHKAF+AdvTimes-i"));
+        assert!(font_name_is_explicit_italic("JKAENH+AdvTimes-bi"));
+        assert!(font_name_is_explicit_italic("ABCDEF+AdvMyriad_I"));
+        assert!(font_name_is_explicit_italic("Advhelvneue-bi"));
+        assert!(font_name_is_explicit_italic("AdvHelneu-BI"));
+        assert!(font_name_is_explicit_italic("MEHKAC+AdvPSUnv-LO"));
+        assert!(font_name_is_explicit_italic("MEHKGI+AdvPSUnv-BO"));
+        assert!(font_name_is_explicit_italic("AdvPSUnv-O"));
+        assert!(font_name_is_explicit_italic("MEHJLA+AdvPS-UVBLO"));
+        assert!(font_name_is_explicit_italic("AdvPSHEL-O"));
+        assert!(font_name_is_explicit_italic("AdvPSHEL-BO"));
+        assert!(font_name_is_explicit_italic("AdvPSMy-RI"));
+        assert!(font_name_is_explicit_italic("AdvPSHN-MI"));
+        // Standard PostScript Obl / Slanted tokens
+        assert!(font_name_is_explicit_italic("HelveticaLTStd-Obl"));
+        assert!(font_name_is_explicit_italic("HelveticaLTStd-BoldObl"));
+        assert!(font_name_is_explicit_italic("UniversLTStd-LightObl"));
+        assert!(font_name_is_explicit_italic("UniversLTStd-CnObl"));
+        assert!(font_name_is_explicit_italic("DejaVuSans-Slanted"));
+        // TeX Computer Modern / Latin Modern text italic & slanted
+        assert!(font_name_is_explicit_italic("ABCDEF+CMTI10"));
+        assert!(font_name_is_explicit_italic("CMSL10"));
+        assert!(font_name_is_explicit_italic("CMBXTI10"));
+        assert!(font_name_is_explicit_italic("CMSSI10"));
+        assert!(font_name_is_explicit_italic("LMRI10"));
+        assert!(font_name_is_explicit_italic("LMBXO10"));
+        assert!(font_name_is_explicit_italic("LMSSBO10"));
     }
 
     #[test]
@@ -107,6 +147,35 @@ mod tests {
         assert!(!font_name_is_explicit_italic("Arial-BoldMT"));
         assert!(!font_name_is_explicit_italic("AdvOT1ef757c0+20"));
         assert!(!font_name_is_explicit_italic("AdvOT34fe1490.B"));
+        // Upright Adv* siblings must remain non-italic
+        assert!(!font_name_is_explicit_italic("MEHKAE+AdvTimes"));
+        assert!(!font_name_is_explicit_italic("MFEEMG+AdvTimes-b"));
+        assert!(!font_name_is_explicit_italic("AdvMyriad_R"));
+        assert!(!font_name_is_explicit_italic("AdvPSUnv"));
+        assert!(!font_name_is_explicit_italic("AdvPSUnv-L"));
+        assert!(!font_name_is_explicit_italic("AdvPSUnv-B"));
+        assert!(!font_name_is_explicit_italic("AdvPS-UVBL"));
+        assert!(!font_name_is_explicit_italic("AdvPSHEL"));
+        assert!(!font_name_is_explicit_italic("AdvPSHEL-B"));
+        assert!(!font_name_is_explicit_italic("AdvPSHN-M"));
+        assert!(!font_name_is_explicit_italic("AdvPSHN-H"));
+        assert!(!font_name_is_explicit_italic("AdvPSMy-R"));
+        assert!(!font_name_is_explicit_italic("AdvPSPAL-R"));
+        assert!(!font_name_is_explicit_italic("AdvPSMPi6"));
+        assert!(!font_name_is_explicit_italic("AdvTir_symb"));
+        assert!(!font_name_is_explicit_italic("AdvPSSym"));
+        // Upright TeX and math symbol/italic fonts must remain non-italic
+        assert!(!font_name_is_explicit_italic("CMR10"));
+        assert!(!font_name_is_explicit_italic("CMBX10"));
+        assert!(!font_name_is_explicit_italic("CMSY10"));
+        assert!(!font_name_is_explicit_italic("CMMI10"));
+        assert!(!font_name_is_explicit_italic("CMSS10"));
+        assert!(!font_name_is_explicit_italic("CMU10"));
+        assert!(!font_name_is_explicit_italic("LMR10"));
+        assert!(!font_name_is_explicit_italic("LMMI10"));
+        assert!(!font_name_is_explicit_italic("LMMathSymbols9-Regular"));
+        assert!(!font_name_is_explicit_italic("ComputerModern-Unslanted"));
+        assert!(!font_name_is_explicit_italic("Noble-Regular"));
     }
 
     #[test]
