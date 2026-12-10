@@ -42,7 +42,8 @@ VRAM, 125 GB ephemeral NVMe) behind the shared `agr-services` ALB
      - Alliance Markdown hygiene (`S01`/`S02` H1 hygiene, canonical H2 section
        headings for `Abstract`/`References`/`Acknowledgments`/back-matter plus
        collision-guarded publisher synonyms such as `Conflict of Interest`,
-       `Data Availability Statement`, and `CRediT authorship contribution statement`,
+       `Declaration of Interests`, `Data Availability Statement`,
+       `Data and Code Availability`, and `CRediT authorship contribution statement`,
        `S07` pipe-table separators, `S09` trailing newline).
 4. **`pdfx-frontmatter-llm` (`llama.cpp` + `Ministral-3-3B-Instruct-2512` `Q4_K_M`, Apache-2.0)**
    - Single shared localhost-only (`127.0.0.1:8090`, `-ngl 99 -c 16384 -np 2`)

@@ -329,9 +329,13 @@ fn match_backmatter_heading(key: &str) -> Option<(&'static str, bool)> {
         | "conflict of interest statement"
         | "conflicts of interest statement"
         | "declaration of competing interest"
-        | "declaration of competing interests" => Some(("Competing Interests", true)),
+        | "declaration of competing interests"
+        | "declaration of interests"
+        | "disclosure and competing interests statement" => Some(("Competing Interests", true)),
         "data availability" => Some(("Data Availability", false)),
-        "data availability statement" => Some(("Data Availability", true)),
+        "data availability statement"
+        | "data and code availability"
+        | "data and resource availability" => Some(("Data Availability", true)),
         "author contributions" => Some(("Author Contributions", false)),
         "credit authorship contribution statement" => Some(("Author Contributions", true)),
         _ => None,
@@ -548,9 +552,21 @@ mod tests {
             "# Title\n\n## Abstract\n\nAbs.\n\n## Author Contributions\n\nRoles.\n\n## Competing Interests\n\nNone.\n\n## Data Availability\n\nZenodo.\n"
         );
 
+        // Cell Press / EMBO / CoB back-matter aliases
+        let cell_embo = "# Title\n\n## DECLARATION OF INTERESTS\n\nNone.\n\n## Data and code availability\n\nGitHub & Zenodo.\n";
+        assert_eq!(
+            normalize_canonical_section_headings(cell_embo),
+            "# Title\n\n## Competing Interests\n\nNone.\n\n## Data Availability\n\nGitHub & Zenodo.\n"
+        );
+        let cob_embo = "# Title\n\n## Disclosure and competing interests statement\n\nNone.\n\n## Data and resource availability\n\nAll data.\n";
+        assert_eq!(
+            normalize_canonical_section_headings(cob_embo),
+            "# Title\n\n## Competing Interests\n\nNone.\n\n## Data Availability\n\nAll data.\n"
+        );
+
         // Collision guard: never rewrite any non-exact heading (alias or dotted/cased variant)
         // when a canonical target (or second matching heading) already exists in the document.
-        let collision = "# Title\n\n## Data Availability\n\nMain.\n\n## Data Availability.\n\nDotted.\n\n## Data availability statement\n\nExtra.\n\n## Conflict of interest\n\nA.\n\n## Declaration of competing interest\n\nB.\n";
+        let collision = "# Title\n\n## Data Availability\n\nMain.\n\n## Data Availability.\n\nDotted.\n\n## Data and code availability\n\nExtra.\n\n## Conflict of interest\n\nA.\n\n## Declaration of interests\n\nB.\n";
         assert_eq!(normalize_canonical_section_headings(collision), collision);
 
         // Out-of-scope / ambiguous headings remain untouched
