@@ -26,8 +26,9 @@ VRAM, 125 GB ephemeral NVMe) behind the shared `agr-services` ALB
      access to all historical v1 runs).
 2. **`pdfx-worker@8081` & `pdfx-worker@8082` (Python FastAPI, `worker-v2/`)**
    - Two isolated localhost-only Docling 2.156 (`TableFormerMode.ACCURATE`, GPU)
-     worker slots with lazy RapidOCR fallback for scanned PDFs and native figure
-     PNG export.
+     worker slots with lazy RapidOCR fallback for scanned PDFs (plus a one-shot
+     RapidOCR retry when digital extraction yields empty Markdown) and native
+     figure PNG export.
    - Run as unprivileged `pdfx-worker` with zero AWS/DB credentials and EC2 IMDS
      blocked via `iptables`.
 3. **`pdfx-pdf` (Rust + Apache-2.0 PDFium, `pdfx-rs/crates/pdfx-pdf`)**

@@ -3,7 +3,8 @@
 Architecture:
 - Zero AWS credentials, zero DB credentials, zero OpenAI calls.
 - Single warm digital Docling `ACCURATE` converter kept in GPU VRAM (~0.9 GiB).
-- Lazy RapidOCR converter instantiated only when `pdfx-pdf prep` detects a scanned PDF,
+- Lazy RapidOCR converter instantiated when `pdfx-pdf prep` detects a scanned PDF
+  or when digital Docling extraction produces empty Markdown (one-shot retry),
   then freed after use if host RSS exceeds `WORKER_OCR_UNLOAD_RSS_MB`.
 - Deterministic Rust `pdfx-pdf` handles scan detection, landscape table auto-rotation,
   font-layer italic restoration, and safe Alliance Markdown normalization.
@@ -41,6 +42,7 @@ from frontmatter import (  # noqa: E402
 )
 from images import export_docling_pictures  # noqa: E402
 from provenance import (  # noqa: E402
+    SEG_MARKER_RE,
     V2_MERGE_CONTRACT_ID,
     seal_merged_page_provenance,
     serialize_docling_with_segments,
@@ -263,6 +265,11 @@ class DoclingV2Engine:
         run_ndjson_path = output_dir / "run.ndjson"
         t_start = time.perf_counter()
         used_ocr = False
+        ocr_fallback_on_empty_digital = False
+        converter: Any = None
+        ocr_converter: Any = None
+        conv_res: Any = None
+        doc: Any = None
 
         with self._lock:
             try:
@@ -311,10 +318,41 @@ class DoclingV2Engine:
                 docling_ms = (time.perf_counter() - t_doc0) * 1000.0
 
                 check_cancel()
-                stage("serialize_provenance", 65)
 
                 # Step 3: Item-level Markdown serialization with <pdfxseg id="N"/> markers
                 marked_md, segments = serialize_docling_with_segments(doc)
+
+                # Step 3b: One-shot RapidOCR fallback when digital extraction yields empty Markdown
+                # (e.g., vector-outlined supplemental figures or image-only plates that passed scan prep).
+                digital_is_empty = not any(seg.text.strip() for seg in segments) and not (
+                    SEG_MARKER_RE.sub("", marked_md).strip()
+                )
+                if not is_scanned and digital_is_empty:
+                    check_cancel()
+                    logger.info(
+                        "Digital extraction produced empty Markdown for process_id=%s (pages=%d); "
+                        "retrying once with RapidOCR",
+                        process_id,
+                        page_count,
+                    )
+                    stage("docling_ocr_fallback", 50)
+                    used_ocr = True
+                    ocr_fallback_on_empty_digital = True
+                    # Drop digital converter/result references first so `_clear_secondary_converters()`
+                    # can actually reclaim VRAM/RAM (e.g. `_digital_images_converter`) before RapidOCR loads.
+                    converter = conv_res = doc = None
+                    t_ocr0 = time.perf_counter()
+                    ocr_converter = self._get_converter(
+                        is_scanned=True, extract_images=extract_images
+                    )
+                    check_cancel()
+                    conv_res = ocr_converter.convert(str(work_pdf))
+                    doc = conv_res.document
+                    docling_ms += (time.perf_counter() - t_ocr0) * 1000.0
+                    check_cancel()
+                    marked_md, segments = serialize_docling_with_segments(doc)
+
+                stage("serialize_provenance", 65)
                 marked_in_path = output_dir / "marked_in.md"
                 marked_out_path = output_dir / "marked_out.md"
                 marked_in_path.write_text(marked_md, encoding="utf-8")
@@ -322,8 +360,8 @@ class DoclingV2Engine:
                 check_cancel()
                 stage("italicize_normalize", 75)
 
-                # Step 4: Deterministic Rust font-layer italicizer (digital) or Markdown hygiene (scanned)
-                if not is_scanned:
+                # Step 4: Deterministic Rust font-layer italicizer (digital) or Markdown hygiene (OCR)
+                if not used_ocr:
                     ital_proc = subprocess.run(
                         [
                             self.pdfx_pdf_bin,
@@ -339,7 +377,7 @@ class DoclingV2Engine:
                     )
                     ital_info = json.loads(ital_proc.stdout)
                 else:
-                    # Scanned OCR PDFs still need soft-hyphen, H1 promotion/demotion, and trailing newline hygiene!
+                    # OCR output has no PDF font-layer spans; still run soft-hyphen & heading hygiene.
                     norm_proc = subprocess.run(
                         [
                             self.pdfx_pdf_bin,
@@ -352,7 +390,10 @@ class DoclingV2Engine:
                         text=True,
                         check=True,
                     )
-                    ital_info = {"skipped": "scanned_pdf", "normalize": json.loads(norm_proc.stdout)}
+                    ital_info = {
+                        "skipped": "ocr_fallback" if ocr_fallback_on_empty_digital else "scanned_pdf",
+                        "normalize": json.loads(norm_proc.stdout),
+                    }
                 marked_final_md = marked_out_path.read_text(encoding="utf-8")
 
                 check_cancel()
@@ -426,6 +467,8 @@ class DoclingV2Engine:
                     "engine": "docling-2.156-accurate+pdfx-pdf-rs",
                     "device": self.device_name,
                     "is_scanned": is_scanned,
+                    "used_ocr": used_ocr,
+                    "ocr_fallback_on_empty_digital": ocr_fallback_on_empty_digital,
                     "page_count": page_count,
                     "rotated_pages": sorted(applied_rotations.keys()),
                     "image_count": len(exported_images),
@@ -505,6 +548,8 @@ class DoclingV2Engine:
                 _write_ndjson(run_ndjson_path, ndjson_events)
                 raise
             finally:
+                # Release frame-local converter & document references before GC / CUDA cache flush.
+                converter = ocr_converter = conv_res = doc = None
                 self._maybe_release_memory(used_ocr=used_ocr)
 
 

@@ -150,3 +150,192 @@ def test_scanned_ocr_converters_are_cached_separately_for_extract_images():
     assert c2 == (True, True)
     assert c1 is not c2
     assert built == [(True, False), (True, True)]
+
+
+def test_empty_digital_markdown_retries_once_with_ocr_and_preserves_monotonic_stages(
+    tmp_path, monkeypatch
+):
+    import extractor as ext_mod
+
+    pdf_path = tmp_path / "vector_fig.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7 fake vector figure")
+    out_dir = tmp_path / "out"
+
+    engine = DoclingV2Engine(pdfx_pdf_bin="/bin/fake-pdfx-pdf", allow_cpu_dev=True)
+    converter_calls: list[tuple[bool, bool]] = []
+    subproc_cmds: list[str] = []
+    released_flags: list[bool] = []
+    stages: list[tuple[str, int]] = []
+
+    class FakeConverter:
+        def __init__(self, scanned: bool):
+            self.scanned = scanned
+
+        def convert(self, _path: str):
+            return SimpleNamespace(document=SimpleNamespace(kind="ocr" if self.scanned else "digital"))
+
+    def fake_get_converter(*, is_scanned: bool, extract_images: bool):
+        converter_calls.append((is_scanned, extract_images))
+        return FakeConverter(is_scanned)
+
+    def fake_serialize(doc):
+        if doc.kind == "digital":
+            return "", []
+        return '<pdfxseg id="0"/>\n# Supplemental Figure S1\n\nOCR text recovered.\n', [
+            MarkedSegment(0, 1, "# Supplemental Figure S1\n\nOCR text recovered.")
+        ]
+
+    def fake_run(cmd, **_kwargs):
+        subcmd = cmd[1]
+        subproc_cmds.append(subcmd)
+        if subcmd == "prep":
+            return SimpleNamespace(
+                stdout=json.dumps({"is_scanned": False, "page_count": 1, "rotated_pages": [], "wrote_upright_pdf": False})
+            )
+        if subcmd == "normalize":
+            Path(cmd[3]).write_text(Path(cmd[2]).read_text(encoding="utf-8"), encoding="utf-8")
+            return SimpleNamespace(stdout=json.dumps({"soft_hyphens_removed": 0}))
+        raise AssertionError(f"Unexpected pdfx-pdf subcommand: {cmd}")
+
+    monkeypatch.setattr(engine, "_get_converter", fake_get_converter)
+    monkeypatch.setattr(engine, "_maybe_release_memory", lambda *, used_ocr: released_flags.append(used_ocr))
+    monkeypatch.setattr(ext_mod, "serialize_docling_with_segments", fake_serialize)
+    monkeypatch.setattr(ext_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(ext_mod, "abc_markdown_report", lambda _md: {"valid": True, "warning_rule_ids": []})
+    monkeypatch.setattr(ext_mod, "hard_abc_validation_reasons", lambda _md: ())
+
+    res = engine.extract_pdf(
+        process_id="proc-ocr-fallback",
+        generation=2,
+        input_pdf_path=pdf_path,
+        output_dir=out_dir,
+        extract_images=False,
+        on_stage=lambda name, pct: stages.append((name, pct)),
+    )
+
+    assert converter_calls == [(False, False), (True, False)]
+    assert subproc_cmds == ["prep", "normalize"]
+    assert released_flags == [True]
+    assert res["is_scanned"] is False
+    assert res["consensus_metrics_json"]["used_ocr"] is True
+    assert res["consensus_metrics_json"]["ocr_fallback_on_empty_digital"] is True
+    assert "OCR text recovered." in Path(res["merged_md_path"]).read_text(encoding="utf-8")
+    # Stage percentages must be strictly non-decreasing
+    pcts = [pct for _, pct in stages]
+    assert pcts == sorted(pcts), stages
+    assert any(name == "docling_ocr_fallback" for name, _ in stages)
+
+
+def test_empty_digital_fallback_with_extract_images_releases_digital_converter_before_ocr(
+    tmp_path, monkeypatch
+):
+    import weakref
+    import extractor as ext_mod
+
+    pdf_path = tmp_path / "vector_fig_img.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7 fake vector figure with image")
+    out_dir = tmp_path / "out_img"
+
+    engine = DoclingV2Engine(pdfx_pdf_bin="/bin/fake-pdfx-pdf", allow_cpu_dev=True)
+    digital_conv_alive_at_ocr_build: list[bool] = []
+    digital_ref: list[weakref.ref] = []
+
+    class FakeConverter:
+        def __init__(self, scanned: bool):
+            self.scanned = scanned
+
+        def convert(self, _path: str):
+            return SimpleNamespace(
+                document=SimpleNamespace(kind="ocr" if self.scanned else "digital", pictures=[])
+            )
+
+    def fake_build(*, do_ocr: bool, generate_picture_images: bool):
+        assert generate_picture_images is True
+        if do_ocr:
+            # Verify `_digital_images_converter` was genuinely GC'd before building `_ocr_images_converter`
+            digital_conv_alive_at_ocr_build.append(digital_ref[0]() is not None)
+            return FakeConverter(True)
+        c = FakeConverter(False)
+        digital_ref.append(weakref.ref(c))
+        return c
+
+    def fake_serialize(doc):
+        if doc.kind == "digital":
+            return "", []
+        return '<pdfxseg id="0"/>\n# Fig S2\n\nRecovered text.\n', [
+            MarkedSegment(0, 1, "# Fig S2\n\nRecovered text.")
+        ]
+
+    def fake_run(cmd, **_kwargs):
+        if cmd[1] == "prep":
+            return SimpleNamespace(
+                stdout=json.dumps({"is_scanned": False, "page_count": 1, "rotated_pages": [], "wrote_upright_pdf": False})
+            )
+        if cmd[1] == "normalize":
+            Path(cmd[3]).write_text(Path(cmd[2]).read_text(encoding="utf-8"), encoding="utf-8")
+            return SimpleNamespace(stdout=json.dumps({}))
+        raise AssertionError(f"Unexpected subcmd: {cmd}")
+
+    monkeypatch.setattr(engine, "_build_converter", fake_build)
+    monkeypatch.setattr(ext_mod, "serialize_docling_with_segments", fake_serialize)
+    monkeypatch.setattr(ext_mod.subprocess, "run", fake_run)
+    monkeypatch.setattr(ext_mod, "abc_markdown_report", lambda _md: {"valid": True, "warning_rule_ids": []})
+    monkeypatch.setattr(ext_mod, "hard_abc_validation_reasons", lambda _md: ())
+
+    res = engine.extract_pdf(
+        process_id="proc-ocr-fallback-img",
+        generation=2,
+        input_pdf_path=pdf_path,
+        output_dir=out_dir,
+        extract_images=True,
+    )
+    assert digital_conv_alive_at_ocr_build == [False]
+    assert res["consensus_metrics_json"]["ocr_fallback_on_empty_digital"] is True
+
+
+def test_empty_ocr_retry_does_not_loop_and_initially_scanned_does_not_retry(tmp_path, monkeypatch):
+    import pytest
+    import extractor as ext_mod
+
+    pdf_path = tmp_path / "blank.pdf"
+    pdf_path.write_bytes(b"%PDF-1.7 blank")
+
+    for initial_scanned, expected_calls in [(False, [(False, False), (True, False)]), (True, [(True, False)])]:
+        engine = DoclingV2Engine(pdfx_pdf_bin="/bin/fake-pdfx-pdf", allow_cpu_dev=True)
+        converter_calls: list[tuple[bool, bool]] = []
+        released_flags: list[bool] = []
+
+        class BlankConverter:
+            def convert(self, _path: str):
+                return SimpleNamespace(document=SimpleNamespace())
+
+        def fake_get_converter(*, is_scanned: bool, extract_images: bool):
+            converter_calls.append((is_scanned, extract_images))
+            return BlankConverter()
+
+        def fake_run(cmd, **_kwargs):
+            if cmd[1] == "prep":
+                return SimpleNamespace(
+                    stdout=json.dumps({"is_scanned": initial_scanned, "page_count": 1, "rotated_pages": [], "wrote_upright_pdf": False})
+                )
+            if cmd[1] == "normalize":
+                Path(cmd[3]).write_text(Path(cmd[2]).read_text(encoding="utf-8"), encoding="utf-8")
+                return SimpleNamespace(stdout=json.dumps({}))
+            raise AssertionError(f"Unexpected subcmd: {cmd}")
+
+        monkeypatch.setattr(engine, "_get_converter", fake_get_converter)
+        monkeypatch.setattr(engine, "_maybe_release_memory", lambda *, used_ocr: released_flags.append(used_ocr))
+        monkeypatch.setattr(ext_mod, "serialize_docling_with_segments", lambda _doc: ("", []))
+        monkeypatch.setattr(ext_mod.subprocess, "run", fake_run)
+
+        with pytest.raises(RuntimeError, match="empty Markdown output"):
+            engine.extract_pdf(
+                process_id=f"proc-blank-{initial_scanned}",
+                generation=2,
+                input_pdf_path=pdf_path,
+                output_dir=tmp_path / f"out-{initial_scanned}",
+                extract_images=False,
+            )
+
+        assert converter_calls == expected_calls
+        assert released_flags == [True]
