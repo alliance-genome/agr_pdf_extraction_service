@@ -336,14 +336,14 @@ esac
     assert rollout_state_file.read_text().strip() == "2"
 
 
-def test_backend_release_publication_restores_ssm_pair_on_partial_write(tmp_path):
+def test_v2_stack_ami_update_preserves_other_parameters_and_handles_noop(tmp_path):
     repo_root = Path(__file__).resolve().parents[2]
     workflow_path = repo_root / ".github" / "workflows" / "main-build-and-deploy.yml"
     workflow = yaml.safe_load(workflow_path.read_text())
-    publish_script = next(
+    update_script = next(
         step["run"]
         for step in workflow["jobs"]["deploy-prod"]["steps"]
-        if step.get("name") == "Publish matched backend AMI and image tag"
+        if step.get("name") == "Update PDFX v2 stack AmiId"
     )
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -354,11 +354,23 @@ def test_backend_release_publication_restores_ssm_pair_on_partial_write(tmp_path
 set -euo pipefail
 printf '%s\n' "$*" >> "$FAKE_AWS_LOG"
 case "$*" in
-  *"ssm get-parameter"*"/backend-ami"*) echo ami-00000000000000001 ;;
-  *"ssm get-parameter"*"/backend-image-tag"*) echo old-tag ;;
-  *"ssm put-parameter"*"--value new-tag"*) exit 42 ;;
-  *"ssm put-parameter"*) exit 0 ;;
-  *) echo "unexpected aws invocation: $*" >&2; exit 90 ;;
+  *"cloudformation describe-stacks"*)
+    echo '{"Stacks":[{"Parameters":[{"ParameterKey":"AmiId","ParameterValue":"ami-old"},{"ParameterKey":"AlertTopicArn","ParameterValue":"arn:aws:sns:us-east-1:123:topic"}]}]}'
+    ;;
+  *"cloudformation update-stack"*)
+    if [ "${FAKE_NOOP:-0}" = "1" ]; then
+      echo "An error occurred (ValidationError): No updates are to be performed." >&2
+      exit 254
+    fi
+    echo '{"StackId":"arn:aws:cloudformation:us-east-1:123:stack/pdfx-v2-staging/1"}'
+    ;;
+  *"cloudformation wait stack-update-complete"*)
+    exit 0
+    ;;
+  *)
+    echo "unexpected aws invocation: $*" >&2
+    exit 90
+    ;;
 esac
 """
     )
@@ -369,28 +381,37 @@ esac
             "PATH": f"{fake_bin}:{env['PATH']}",
             "FAKE_AWS_LOG": str(aws_log),
             "AWS_REGION": "us-east-1",
-            "SSM_PREFIX": "/pdfx",
+            "CFN_STACK_NAME": "pdfx-v2-staging",
             "NEW_AMI_ID": "ami-00000000000000002",
-            "IMAGE_TAG": "new-tag",
         }
     )
 
     result = subprocess.run(
-        ["bash", "-c", publish_script],
+        ["bash", "-c", update_script],
         cwd=repo_root,
         env=env,
         text=True,
         capture_output=True,
         check=False,
     )
-
-    assert result.returncode == 42
-    assert "restoring the previous SSM pair" in result.stderr
+    assert result.returncode == 0, result.stderr
     calls = aws_log.read_text()
-    assert "--value ami-00000000000000002" in calls
-    assert "--value new-tag" in calls
-    assert "--value ami-00000000000000001" in calls
-    assert "--value old-tag" in calls
+    assert "--use-previous-template" in calls
+    assert "--capabilities CAPABILITY_NAMED_IAM" in calls
+    assert '"ParameterKey": "AmiId", "ParameterValue": "ami-00000000000000002"' in calls
+    assert '"ParameterKey": "AlertTopicArn", "UsePreviousValue": true' in calls
+
+    env["FAKE_NOOP"] = "1"
+    noop_result = subprocess.run(
+        ["bash", "-c", update_script],
+        cwd=repo_root,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert noop_result.returncode == 0, noop_result.stderr
+    assert "Stack already references target AMI" in noop_result.stdout
 
 
 def test_task_definition_is_environment_parameterized():
@@ -447,16 +468,18 @@ def test_iam_policy_is_environment_parameterized_and_allows_image_tags():
     gh_policy_path = Path(__file__).resolve().parents[2] / "deploy" / "aws" / "github-actions-deploy-policy.json"
     gh_policy_text = gh_policy_path.read_text()
     gh_policy = json.loads(gh_policy_text)
-    assert "repository/agr_pdfx_proxy" in gh_policy_text
-    assert "repository/agr_pdfx_backend" in gh_policy_text
-    profile_read = next(
+    assert "repository/agr_pdfx_proxy" not in gh_policy_text
+    assert "repository/agr_pdfx_backend" not in gh_policy_text
+    assert "stack/pdfx-v2-staging/*" in gh_policy_text
+    assert "autoScalingGroupName/pdfx-v2-asg" in gh_policy_text
+    v2_role_pass = next(
         statement
         for statement in gh_policy["Statement"]
-        if statement["Sid"] == "ReadBackendInstanceProfile"
+        if statement["Sid"] == "PassV2HostRoleToEc2"
     )
-    assert profile_read["Action"] == "iam:GetInstanceProfile"
-    assert profile_read["Resource"] == (
-        "arn:aws:iam::100225593120:instance-profile/pdfx-ec2-profile"
+    assert v2_role_pass["Action"] == "iam:PassRole"
+    assert v2_role_pass["Resource"] == (
+        "arn:aws:iam::100225593120:role/pdfx-v2-host-role"
     )
 
     stack_path = Path(__file__).resolve().parents[2] / "deploy" / "aws" / "pdfx-stack.yaml"

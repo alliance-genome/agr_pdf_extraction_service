@@ -1,38 +1,30 @@
-"""Tests for the main branch deployment workflow."""
+"""Tests for the PDFX v2 main branch deployment workflow."""
 
 from pathlib import Path
 import re
+import subprocess
 
 import yaml
 
 
-WORKFLOW_PATH = (
-    Path(__file__).resolve().parents[2]
-    / ".github"
-    / "workflows"
-    / "main-build-and-deploy.yml"
-)
-PACKER_TEMPLATE_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "deploy"
-    / "aws"
-    / "ami"
-    / "pdfx-backend.pkr.hcl"
-)
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW_PATH = ROOT / ".github" / "workflows" / "main-build-and-deploy.yml"
+PACKER_TEMPLATE_PATH = ROOT / "deploy" / "aws" / "v2" / "ami" / "pdfx-v2.pkr.hcl"
+PRUNE_SCRIPT_PATH = ROOT / "deploy" / "aws" / "v2" / "ami" / "prune_v2_amis.sh"
 
 
 def _load_workflow():
     return yaml.safe_load(WORKFLOW_PATH.read_text())
 
 
-def _backend_path_pattern():
+def _v2_runtime_path_pattern():
     detector = next(
         step
         for step in _load_workflow()["jobs"]["on-merge"]["steps"]
         if step.get("id") == "changed"
     )["run"]
     match = re.search(
-        r"if grep -Eq '([^']*deploy/Dockerfile\\\.gpu[^']*)' <<< \"\$changed_files\"; then",
+        r"if grep -Eq '([^']*pdfx-v2\\\.pkr\\\.hcl[^']*)' <<< \"\$changed_files\"; then",
         detector,
     )
     assert match is not None
@@ -46,20 +38,29 @@ def test_workflow_supports_merged_prs_and_manual_recovery():
     assert "types: [closed]" in workflow
     assert "github.event.pull_request.merged == true" in workflow
     assert "workflow_dispatch:" in workflow
-    assert "force_proxy_deploy:" in workflow
-    assert "force_backend_bake:" in workflow
-    assert "backend_build_subnet_id:" in workflow
+    assert "force_deploy:" in workflow
+    assert "bake_only:" in workflow
+    assert "build_subnet_id:" in workflow
     assert "default: subnet-3ebf4477" in workflow
     assert "no-deploy" in workflow
+    # Ensure retired v1 proxy/ECR/ECS/idle-guard paths are completely gone.
+    assert "agr_pdfx_proxy" not in workflow
+    assert "agr_pdfx_backend" not in workflow
+    assert "pdfx-ec2-profile" not in workflow
+    assert "pdfx-idle-guard" not in workflow
 
 
-def test_packer_allows_two_hours_for_large_ami_registration():
+def test_packer_v2_template_writes_manifest_and_polls_long_enough():
     template = PACKER_TEMPLATE_PATH.read_text()
 
     polling = re.search(r"aws_polling\s*\{(?P<body>.*?)\}", template, re.DOTALL)
     assert polling is not None
-    assert re.search(r"delay_seconds\s*=\s*20\b", polling.group("body"))
-    assert re.search(r"max_attempts\s*=\s*360\b", polling.group("body"))
+    assert re.search(r"delay_seconds\s*=\s*30\b", polling.group("body"))
+    assert re.search(r"max_attempts\s*=\s*180\b", polling.group("body"))
+
+    manifest = re.search(r'post-processor\s+"manifest"\s*\{(?P<body>.*?)\}', template, re.DOTALL)
+    assert manifest is not None
+    assert 'output     = "manifest.json"' in manifest.group("body")
 
 
 def test_workflow_uses_one_environment_scoped_oidc_release_job():
@@ -80,79 +81,47 @@ def test_workflow_uses_one_environment_scoped_oidc_release_job():
     }
     assert id_token_writers == {"deploy-prod"}
 
-    deploy_prod = jobs["deploy-prod"]
-    assert "build-proxy-image" in (deploy_prod.get("needs") or [])
-    assert "always()" in deploy_prod["if"]
-
     step_uses = [
         step.get("uses", "")
         for job in jobs.values()
         for step in (job.get("steps") or [])
     ]
     assert step_uses.count("aws-actions/configure-aws-credentials@v5") == 1
-    assert step_uses.count("docker/build-push-action@v6") == 2
-    assert "actions/upload-artifact@v4" in step_uses
-    assert "actions/download-artifact@v5" in step_uses
+    assert "hashicorp/setup-packer@v3" in step_uses
+    assert "aws-actions/amazon-ecr-login@v2" not in step_uses
 
     workflow_text = WORKFLOW_PATH.read_text()
     assert "role-to-assume: ${{ secrets.GH_ACTIONS_AWS_ROLE }}" in workflow_text
     assert "role-duration-seconds: 10800" in workflow_text
-    assert "file: ./deploy/Dockerfile.gpu" in workflow_text
-    assert 'backend_git_ref="${SOURCE_REF}"' in workflow_text
-    assert "BUILD_SUBNET_ID: ${{ inputs.backend_build_subnet_id || 'subnet-3ebf4477' }}" in workflow_text
+    assert "CFN_STACK_NAME: pdfx-v2-staging" in workflow_text
+    assert "ASG_NAME: pdfx-v2-asg" in workflow_text
+    assert "BUILD_SUBNET_ID: ${{ inputs.build_subnet_id || 'subnet-3ebf4477' }}" in workflow_text
 
 
-def test_change_scope_avoids_unrelated_builds_and_covers_backend_inputs():
-    data = _load_workflow()
-    scope_steps = data["jobs"]["on-merge"]["steps"]
-    detector = next(step for step in scope_steps if step.get("id") == "changed")
-    detector_script = detector["run"]
-
-    assert "proxy-changed" in detector_script
-    assert "backend-changed" in detector_script
-    assert "idle-guard-changed" in detector_script
-    assert "main-stack-changed" in detector_script
-    assert "gh api --paginate" in detector_script
-    assert 'pulls/${PR_NUMBER}/files?per_page=100' in detector_script
-    assert "git diff --name-only HEAD~1 HEAD" not in detector_script
-    assert "proxy/app/" in detector_script
-    assert "proxy/deploy/" in detector_script
-    assert "alembic/" in detector_script
-    assert "deploy/gpu-constraints" in detector_script
-    assert "deploy/deploy" in detector_script
-    assert "deploy/aws/ami/(pdfx-backend" in detector_script
-
-    jobs = data["jobs"]
-    assert jobs["build-proxy-image"]["if"] == "needs.on-merge.outputs.proxy-changed == 'true'"
-    backend_build = next(
-        step
-        for step in jobs["deploy-prod"]["steps"]
-        if step.get("name") == "Build and push immutable backend image tag"
-    )
-    assert "backend-changed" in backend_build["if"]
-    assert "idle-guard-deploy-required" in jobs
-    assert "main-stack-reconcile-required" in jobs
-    assert "--reuse-existing-parameters" in WORKFLOW_PATH.read_text()
-
-
-def test_backend_change_scope_only_includes_runtime_and_bake_inputs():
-    pattern = _backend_path_pattern()
+def test_v2_runtime_change_scope_matches_packer_inputs():
+    pattern = _v2_runtime_path_pattern()
 
     triggering_paths = (
-        ".dockerignore",
-        "requirements.txt",
-        "alembic/versions/example.py",
-        "app/main.py",
-        "deploy/Dockerfile.gpu",
-        "deploy/docker-compose.gpu.yml",
-        "deploy/aws/ami/pdfx-backend.pkr.hcl",
-        "deploy/aws/ami/provision.sh",
+        "pdfx-rs/Cargo.toml",
+        "pdfx-rs/Cargo.lock",
+        "pdfx-rs/rust-toolchain.toml",
+        "pdfx-rs/crates/pdfx-pdf/src/lib.rs",
+        "worker-v2/engine.py",
+        "pdfx_observability.py",
+        "app/services/abc_markdown_policy.py",
+        "app/services/page_provenance.py",
+        "deploy/aws/v2/ami/pdfx-v2.pkr.hcl",
+        "deploy/aws/v2/ami/provision_v2.sh",
+        "deploy/aws/v2/scripts/load_ssm_env.sh",
+        "deploy/aws/v2/systemd/pdfx-api.service",
+        "deploy/aws/ami/test-sample.pdf",
+        "deploy/aws/ami/test-scan.pdf",
     )
     ignored_paths = (
         "README.md",
-        "deploy/aws/ami/README.md",
-        "deploy/aws/ami/tests/test_prune_amis.sh",
-        "deploy/aws/ami/prune_amis.sh",
+        "deploy/aws/v2/pdfx-v2-stack.yaml",
+        "deploy/aws/v2/ami/prune_v2_amis.sh",
+        "tests/test_something.py",
         ".github/workflows/main-build-and-deploy.yml",
     )
 
@@ -160,44 +129,87 @@ def test_backend_change_scope_only_includes_runtime_and_bake_inputs():
     assert not any(pattern.search(path) for path in ignored_paths)
 
 
-def test_proxy_latest_moves_only_after_rollout_and_public_smoke_test():
+def test_rollout_order_enforces_zero_downtime_and_post_rollout_pruning():
     steps = _load_workflow()["jobs"]["deploy-prod"]["steps"]
     step_names = [step.get("name", "") for step in steps]
 
-    deploy_idx = step_names.index("Register task definition and roll ECS service")
-    smoke_idx = step_names.index("Smoke test the public proxy")
-    latest_idx = step_names.index("Promote proxy :latest to the deployed image")
+    bake_idx = step_names.index("Bake PDFX v2 GPU AMI")
+    stack_idx = step_names.index("Update PDFX v2 stack AmiId")
+    refresh_idx = step_names.index("Roll PDFX v2 ASG with zero-downtime instance refresh")
+    smoke_idx = step_names.index("Smoke test public PDFX v2 health endpoint")
+    prune_idx = step_names.index("Prune old PDFX v2 baked AMIs")
 
-    assert deploy_idx < smoke_idx < latest_idx
-    assert steps[latest_idx]["if"] == (
-        "success() && needs.on-merge.outputs.proxy-changed == 'true'"
+    assert bake_idx < stack_idx < refresh_idx < smoke_idx < prune_idx
+    assert "aws ec2 wait image-available" in steps[bake_idx]["run"]
+    assert '"MinHealthyPercentage":100' in steps[refresh_idx]["run"]
+    assert '"MaxHealthyPercentage":200' in steps[refresh_idx]["run"]
+    assert '"InstanceWarmup":600' in steps[refresh_idx]["run"]
+    assert '"AutoRollback":false' in steps[refresh_idx]["run"]
+    assert "cancel-instance-refresh" in steps[refresh_idx]["run"]
+    assert "/api/v1/health" in steps[smoke_idx]["run"]
+    assert "prune_v2_amis.sh" in steps[prune_idx]["run"]
+
+
+def test_prune_v2_amis_selection_keeps_latest_and_protected():
+    sample = "\n".join(
+        [
+            "2026-12-08T01:00:00Z ami-1",
+            "2026-12-10T03:00:00Z ami-5",
+            "2026-12-09T01:00:00Z ami-2",
+            "2026-12-10T01:00:00Z ami-3",
+            "2026-12-10T02:00:00Z ami-4",
+        ]
     )
-    assert "/api/v1/health/live" in steps[smoke_idx]["run"]
-    assert "/api/v1/metrics" in steps[smoke_idx]["run"]
-
-
-def test_backend_latest_moves_only_after_ami_and_ssm_publication():
-    steps = _load_workflow()["jobs"]["deploy-prod"]["steps"]
-    step_names = [step.get("name", "") for step in steps]
-
-    build_idx = step_names.index("Build and push immutable backend image tag")
-    bake_idx = step_names.index("Bake backend AMI")
-    publish_idx = step_names.index("Publish matched backend AMI and image tag")
-    prune_idx = step_names.index("Prune old baked AMIs")
-    latest_idx = step_names.index(
-        "Promote backend :latest after successful AMI publication"
+    out = subprocess.check_output(
+        [
+            "bash",
+            "-c",
+            f'source "{PRUNE_SCRIPT_PATH}" && select_amis_to_deregister 3 "$1" "$2"',
+            "_",
+            "ami-1\nami-5",
+            sample,
+        ],
+        text=True,
     )
+    # Newest 3 are ami-5, ami-4, ami-3; ami-1 is protected -> only ami-2 pruned.
+    assert out.strip().splitlines() == ["ami-2"]
 
-    assert build_idx < bake_idx < publish_idx < prune_idx < latest_idx
-    assert steps[latest_idx]["if"] == (
-        "success() && needs.on-merge.outputs.backend-changed == 'true'"
+
+def test_prune_v2_amis_skips_deletion_when_protection_query_fails(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    aws_log = tmp_path / "aws.log"
+    fake_aws = fake_bin / "aws"
+    fake_aws.write_text(
+        """#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$FAKE_AWS_LOG"
+case "$*" in
+  *"describe-launch-template-versions"*)
+    [ "${FAIL_LT:-0}" = "1" ] && exit 1
+    echo "ami-1"
+    ;;
+  *"describe-instances"*)
+    [ "${FAIL_INST:-0}" = "1" ] && exit 1
+    echo "ami-1"
+    ;;
+  *)
+    echo "unexpected aws call: $*" >&2
+    exit 90
+    ;;
+esac
+"""
     )
-    bake_script = steps[bake_idx]["run"]
-    assert "aws ec2 wait image-available" in bake_script
-    assert 'echo "ami-id=${AMI_ID}" >> "$GITHUB_OUTPUT"' in bake_script
-    publish_script = steps[publish_idx]["run"]
-    assert "backend-ami" in publish_script
-    assert "--data-type aws:ec2:image" in publish_script
-    assert "backend-image-tag" in publish_script
-    assert "rollback_release_pair" in publish_script
-    assert '"$PUBLISHED_AMI_ID" != "$NEW_AMI_ID"' in publish_script
+    fake_aws.chmod(0o755)
+    import os
+    for env_override, expected_msg in (
+        ({"FAIL_LT": "1"}, "describe-launch-template-versions failed"),
+        ({"FAIL_INST": "1"}, "describe-instances failed"),
+    ):
+        aws_log.write_text("")
+        env = os.environ.copy()
+        env.update({"PATH": f"{fake_bin}:{env['PATH']}", "FAKE_AWS_LOG": str(aws_log), **env_override})
+        res = subprocess.run(["bash", str(PRUNE_SCRIPT_PATH)], env=env, text=True, capture_output=True, check=False)
+        assert res.returncode == 0
+        assert expected_msg in res.stdout
+        assert "deregister-image" not in aws_log.read_text()

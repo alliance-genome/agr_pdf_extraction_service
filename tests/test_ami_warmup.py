@@ -157,8 +157,12 @@ def test_bake_copies_reviewed_helper_and_forwards_packer_limits():
 
 def test_fixture_and_helper_changes_trigger_backend_bake():
     workflow = (ROOT / ".github/workflows/main-build-and-deploy.yml").read_text()
-    line = next(line for line in workflow.splitlines() if "if grep -Eq" in line and "warmup" in line)
+    line = next(line for line in workflow.splitlines() if "if grep -Eq" in line and "pdfx-v2" in line)
     pattern = line.split("'", 2)[1]
-    for filename in ("warmup.py", "test-sample.pdf", "test-scan.pdf"):
-        check = subprocess.run(["grep", "-Eq", pattern], input=f"deploy/aws/ami/{filename}\n", text=True)
+    for path in (
+        "deploy/aws/ami/test-sample.pdf",
+        "deploy/aws/ami/test-scan.pdf",
+        "deploy/aws/v2/ami/provision_v2.sh",
+    ):
+        check = subprocess.run(["grep", "-Eq", pattern], input=f"{path}\n", text=True)
         assert check.returncode == 0

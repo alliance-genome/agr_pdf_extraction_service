@@ -163,4 +163,9 @@ build {
     ]
     script = "${path.root}/provision_v2.sh"
   }
+
+  post-processor "manifest" {
+    output     = "manifest.json"
+    strip_path = true
+  }
 }
