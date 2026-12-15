@@ -245,11 +245,11 @@ jobs:
             --region "${AWS_REGION}" \
             --auto-scaling-group-name "${ASG_NAME}" \
             --strategy Rolling \
-            --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":200,"InstanceWarmup":300,"AutoRollback":false,"SkipMatching":true}' \
+            --preferences '{"MinHealthyPercentage":100,"MaxHealthyPercentage":200,"InstanceWarmup":600,"AutoRollback":false,"SkipMatching":true}' \
             --query InstanceRefreshId --output text)"
           echo "Started ASG Instance Refresh: ${REFRESH_ID}"
 
-          for attempt in $(seq 1 75); do
+          for attempt in $(seq 1 120); do
             STATUS="$(aws autoscaling describe-instance-refreshes \
               --region "${AWS_REGION}" \
               --auto-scaling-group-name "${ASG_NAME}" \
@@ -260,7 +260,7 @@ jobs:
               --auto-scaling-group-name "${ASG_NAME}" \
               --instance-refresh-ids "${REFRESH_ID}" \
               --query 'InstanceRefreshes[0].PercentageComplete' --output text)"
-            echo "[${attempt}/75] Instance Refresh ${REFRESH_ID}: ${STATUS} (${PCT}%)"
+            echo "[${attempt}/120] Instance Refresh ${REFRESH_ID}: ${STATUS} (${PCT}%)"
             case "${STATUS}" in
               Successful)
                 exit 0
@@ -275,7 +275,10 @@ jobs:
             esac
             sleep 20
           done
-          echo "ERROR: Timed out waiting for ASG Instance Refresh ${REFRESH_ID}." >&2
+          echo "ERROR: Timed out waiting for ASG Instance Refresh ${REFRESH_ID}; cancelling to unblock future deploys." >&2
+          aws autoscaling cancel-instance-refresh \
+            --region "${AWS_REGION}" \
+            --auto-scaling-group-name "${ASG_NAME}" || true
           exit 1
 
       - name: Smoke test public PDFX v2 health endpoint

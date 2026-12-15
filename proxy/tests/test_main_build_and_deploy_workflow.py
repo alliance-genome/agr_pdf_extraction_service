@@ -143,7 +143,9 @@ def test_rollout_order_enforces_zero_downtime_and_post_rollout_pruning():
     assert "aws ec2 wait image-available" in steps[bake_idx]["run"]
     assert '"MinHealthyPercentage":100' in steps[refresh_idx]["run"]
     assert '"MaxHealthyPercentage":200' in steps[refresh_idx]["run"]
+    assert '"InstanceWarmup":600' in steps[refresh_idx]["run"]
     assert '"AutoRollback":false' in steps[refresh_idx]["run"]
+    assert "cancel-instance-refresh" in steps[refresh_idx]["run"]
     assert "/api/v1/health" in steps[smoke_idx]["run"]
     assert "prune_v2_amis.sh" in steps[prune_idx]["run"]
 
